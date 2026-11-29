@@ -1596,6 +1596,7 @@ class TestMacIntegration(unittest.TestCase):
                     self.assertEqual(sc[sc.index("--low-level-retries") + 1], "3")
 
                 # macOS `/sbin/mount -t nfs` uses IPv4 127.0.0.1:/ + hardened NFSv3 stability options (never `nobrowse`)
+                self.assertGreaterEqual(DAEMON_SCHEMA_VERSION, 4)
                 for mc in mount_cmds:
                     self.assertIn("127.0.0.1:/", mc)
                     self.assertNotIn("localhost:/", mc)
@@ -1605,7 +1606,9 @@ class TestMacIntegration(unittest.TestCase):
                         "proto=tcp",
                         "soft",
                         "intr",
-                        "deadtimeout=0",
+                        "timeo=150",
+                        "retrans=2",
+                        "deadtimeout=45",
                         "mutejukebox",
                         "noquota",
                         "noatime",
@@ -1615,6 +1618,7 @@ class TestMacIntegration(unittest.TestCase):
                         "acdirmax=120",
                     ):
                         self.assertIn(req_opt, opts)
+                    self.assertNotIn("deadtimeout=0", opts)
                     self.assertNotIn("nobrowse", opts)
             finally:
                 if old_cfg_dir is None:
@@ -1958,6 +1962,412 @@ class TestMacIntegration(unittest.TestCase):
             self.assertFalse((cache / "automount.log").exists())
             self.assertFalse((cache / "repair_sidebar_v1.swift").exists())
             self.assertFalse(legacy_rclone.exists())
+
+    def test_unmount_sshfs_falls_through_to_umount_force_when_diskutil_fails(self) -> None:
+        """If `diskutil unmount force` fails on a wedged macOS NFS mount, `unmount_sshfs` MUST fall through
+        to `/sbin/umount -f` instead of breaking out of the candidate loop early."""
+        import subprocess as sp
+        from unittest.mock import patch
+
+        from remote_fleet.mount import unmount_sshfs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mp = Path(tmp) / "pc" / "C"
+            mp.mkdir(parents=True)
+            state = {"mounted": True}
+            seen_cmds: list[list[str]] = []
+
+            def fake_run(cmd: list[str], **kwargs: object) -> sp.CompletedProcess[str]:
+                seen_cmds.append(list(cmd))
+                if "diskutil" in cmd[0]:
+                    # Simulate DiskArbitration failing on wedged NFS mount
+                    return sp.CompletedProcess(cmd, 1, stdout="", stderr="Unmount failed")
+                if "umount" in cmd[0]:
+                    state["mounted"] = False
+                    return sp.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return sp.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+            with (
+                patch("remote_fleet.mount.platform.system", return_value="Darwin"),
+                patch("remote_fleet.mount.is_mounted", side_effect=lambda _p: state["mounted"]),
+                patch("remote_fleet.mount.os.path.isabs", side_effect=lambda s: s.startswith("/")),
+                patch("remote_fleet.mount.shutil.which", side_effect=lambda n: f"/usr/sbin/{n}"),
+                patch("remote_fleet.mount.subprocess.run", side_effect=fake_run),
+                patch("remote_fleet.mount.time.sleep", return_value=None),
+            ):
+                res = unmount_sshfs(mp)
+
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["unmounted"])
+            self.assertEqual(len(seen_cmds), 2)
+            self.assertIn("diskutil", seen_cmds[0][0])
+            self.assertIn("umount", seen_cmds[1][0])
+
+    def test_fast_probe_endpoint_primary_fast_path_and_parallel_dhcp_fallback(self) -> None:
+        """Verify `FleetTransport.fast_probe_endpoint`:
+        1) Probes ONLY primary LAN host when online (zero unnecessary mDNS/Tailscale traffic).
+        2) Falls back in parallel to `danlin-hud.local` on DHCP IP drift and prefers LAN over Tailscale."""
+        from unittest.mock import patch
+
+        from remote_fleet.config import FleetConfig, MachineConfig
+        from remote_fleet.transport import FleetTransport
+
+        old_self = os.environ.get("REMOTE_FLEET_SELF")
+        os.environ["REMOTE_FLEET_SELF"] = "mac-mini"
+        try:
+            pc = MachineConfig(
+                id="pc",
+                name="Home PC (danlin-hud)",
+                lan_host="192.168.68.70",
+                tailscale_host="100.93.148.108",
+                user="danli",
+                os="windows",
+            )
+            tr = FleetTransport(FleetConfig(machines=[pc], prefer_lan=True))
+
+            # 1. Primary IPv4 LAN online -> probes ONLY 192.168.68.70!
+            probed_fast: list[str] = []
+
+            def fake_primary_ok(host: str, port: int, timeout_s: float) -> tuple[bool, float | None, str]:
+                probed_fast.append(host)
+                return (host == "192.168.68.70", 1.2 if host == "192.168.68.70" else None, "")
+
+            with (
+                patch("remote_fleet.transport.is_local_tailscale_running", return_value=True),
+                patch.object(tr, "_tcp_probe", side_effect=fake_primary_ok),
+            ):
+                ep1 = tr.fast_probe_endpoint(pc, lan_timeout=0.5, ts_timeout=0.6)
+            self.assertTrue(ep1.reachable)
+            self.assertEqual(ep1.transport, "lan")
+            self.assertEqual(ep1.host, "192.168.68.70")
+            self.assertEqual(probed_fast, ["192.168.68.70"])
+
+            # 2. DHCP IP drifted -> both `danlin-hud.local` and Tailscale succeed, LAN wins!
+            def fake_dhcp_drift(host: str, port: int, timeout_s: float) -> tuple[bool, float | None, str]:
+                if host == "danlin-hud.local":
+                    return True, 2.0, ""
+                if host == "100.93.148.108":
+                    return True, 8.0, ""
+                return False, None, "refused"
+
+            with (
+                patch("remote_fleet.transport.is_local_tailscale_running", return_value=True),
+                patch.object(tr, "_tcp_probe", side_effect=fake_dhcp_drift),
+            ):
+                ep2 = tr.fast_probe_endpoint(pc, lan_timeout=0.5, ts_timeout=0.6)
+            self.assertTrue(ep2.reachable)
+            self.assertEqual(ep2.transport, "lan")
+            self.assertEqual(ep2.host, "danlin-hud.local")
+        finally:
+            if old_self is None:
+                os.environ.pop("REMOTE_FLEET_SELF", None)
+            else:
+                os.environ["REMOTE_FLEET_SELF"] = old_self
+
+    def test_on_demand_pc_offline_detach_and_auto_reconnect_lifecycle(self) -> None:
+        """End-to-end test for on-demand PC connection lifecycle across a PC restart:
+        1) `unmount_machine_mounts` unmounts BEFORE killing daemons, cleans symlinks/empty drive dirs,
+           prunes child `mounts.json` entries, and NEVER deletes the permanent APFS `pc/` container inode.
+        2) `mount_single_machine_root` automatically detaches stale mounts when `pc` is unreachable.
+        3) `reconcile_mounts_once`:
+           - Steady online -> ZERO SSH, ZERO mount calls, ZERO `_probe_mount_health`.
+           - PC goes offline -> fail #1 triggers `needs_fast_recheck=True` (no premature detach);
+             fail #2 IMMEDIATELY detaches ALL PC mounts cleanly!
+           - PC stays offline -> ZERO reconnect retries, ZERO repeated unmounts.
+           - PC comes back online (with new DHCP IP!) -> automatically remounts + refreshes Finder.
+           - Wake-from-sleep (`force_health_check=True`) probes ONLY primary SSD `pc-C` (never parked HDD `pc-D`)
+             and repairs cleanly if `pc-C` is unresponsive.
+           - Failed mount backoff backs off then resets immediately when PC cycles offline -> online.
+        4) `stop_mount_watcher` respects PID command verification (never kills recycled unrelated PIDs)."""
+        import json
+        import subprocess as sp
+        from unittest.mock import patch
+
+        from remote_fleet.config import FleetConfig, MachineConfig, load_mounts_registry, save_mounts_registry
+        from remote_fleet.mac_integration import (
+            DAEMON_SCHEMA_VERSION,
+            mount_single_machine_root,
+            reconcile_mounts_once,
+            stop_mount_watcher,
+            unmount_machine_mounts,
+        )
+        from remote_fleet.mount import parse_macos_mount_output
+        from remote_fleet.transport import EndpointStatus, FleetTransport
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_home = tmp_path / "home"
+            fake_home.mkdir()
+            cfg_dir = tmp_path / "cfg"
+            daemons = fake_home / ".cache" / "remote-fleet" / "daemons"
+            daemons.mkdir(parents=True)
+            root = tmp_path / "RemoteComputers"
+            pc_container = root / "pc"
+            pc_container.mkdir(parents=True)
+            (pc_container / ".metadata_never_index").touch()
+            orig_inode = pc_container.stat().st_ino
+
+            old_cfg_dir = os.environ.get("REMOTE_FLEET_CONFIG_DIR")
+            old_self = os.environ.get("REMOTE_FLEET_SELF")
+            os.environ["REMOTE_FLEET_CONFIG_DIR"] = str(cfg_dir)
+            os.environ["REMOTE_FLEET_SELF"] = "mac-mini"
+            try:
+                pc = MachineConfig(
+                    id="pc",
+                    name="Home PC (danlin-hud)",
+                    lan_host="192.168.68.70",
+                    tailscale_host="100.93.148.108",
+                    user="danli",
+                    os="windows",
+                )
+                cfg = FleetConfig(machines=[pc])
+                tr = FleetTransport(cfg)
+
+                mounted_set: set[str] = set()
+
+                def _populate_pc_mounts(host: str = "192.168.68.70") -> None:
+                    for drv, pid in (("C", 40001), ("D", 40002), ("Y", 40003)):
+                        mp = (pc_container / drv).resolve()
+                        mp.mkdir(parents=True, exist_ok=True)
+                        mounted_set.add(str(mp))
+                        (daemons / f"pc-{drv}.json").write_text(
+                            json.dumps(
+                                {
+                                    "schema": DAEMON_SCHEMA_VERSION,
+                                    "pid": pid,
+                                    "port": 51000 + pid % 100,
+                                    "host": host,
+                                    "machine_id": "pc",
+                                    "mount_point": str(mp),
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                    for link_name, target in (("Home", "C/Users/danli"), ("WSL", "Y")):
+                        lp = pc_container / link_name
+                        if lp.is_symlink():
+                            lp.unlink()
+                        lp.symlink_to(target)
+                    save_mounts_registry(
+                        {
+                            str(pc_container.resolve()): {
+                                "machine_id": "pc",
+                                "remote_root": "C:/Users/danli",
+                                "container_only": "1",
+                            },
+                            str((pc_container / "C").resolve()): {"machine_id": "pc", "remote_root": "C:/"},
+                            str((pc_container / "D").resolve()): {"machine_id": "pc", "remote_root": "D:/"},
+                            str((pc_container / "Y").resolve()): {
+                                "machine_id": "pc",
+                                "remote_root": "wsl://Ubuntu/",
+                                "wsl_distro": "Ubuntu",
+                            },
+                        }
+                    )
+
+                def _current_mount_table() -> dict[str, str]:
+                    lines = ["/dev/disk3s1s1 on / (apfs, local)"]
+                    for mp in sorted(mounted_set):
+                        lines.append(f"127.0.0.1:/ on {mp} (nfs, nodev, nosuid, mounted by danlinyu)")
+                    return parse_macos_mount_output("\n".join(lines))
+
+                event_order: list[str] = []
+
+                def fake_unmount(path: Path) -> dict[str, object]:
+                    p_str = str(path.resolve())
+                    event_order.append(f"unmount:{path.name}")
+                    mounted_set.discard(p_str)
+                    return {"ok": True, "unmounted": True, "local_path": p_str}
+
+                def fake_kill_daemon(pid: int) -> None:
+                    event_order.append(f"kill:{pid}")
+
+                # 1. Verify `unmount_machine_mounts` order & permanent container inode preservation
+                _populate_pc_mounts()
+                with (
+                    patch("remote_fleet.mac_integration.Path.home", return_value=fake_home),
+                    patch("remote_fleet.mac_integration.platform.system", return_value="Darwin"),
+                    patch("remote_fleet.mac_integration._daemons_dir", return_value=daemons),
+                    patch("remote_fleet.mac_integration.get_macos_mount_table", side_effect=_current_mount_table),
+                    patch("remote_fleet.mac_integration.is_mounted", side_effect=lambda p: str(p.resolve()) in mounted_set),
+                    patch("remote_fleet.mac_integration.unmount_sshfs", side_effect=fake_unmount),
+                    patch("remote_fleet.mac_integration._safe_kill_rclone_daemon_pid", side_effect=fake_kill_daemon),
+                ):
+                    det = unmount_machine_mounts("pc", pc_container)
+
+                self.assertTrue(det["ok"], det)
+                self.assertEqual(len(det["unmounted"]), 3)
+                self.assertEqual(det["stopped_daemons"], 3)
+                # Every unmount MUST occur strictly BEFORE any daemon kill!
+                first_kill_idx = next(i for i, e in enumerate(event_order) if e.startswith("kill:"))
+                last_unmount_idx = max(i for i, e in enumerate(event_order) if e.startswith("unmount:"))
+                self.assertLess(last_unmount_idx, first_kill_idx, event_order)
+                # Container directory & its APFS inode + `.metadata_never_index` MUST survive intact!
+                self.assertTrue(pc_container.is_dir())
+                self.assertEqual(pc_container.stat().st_ino, orig_inode)
+                self.assertTrue((pc_container / ".metadata_never_index").is_file())
+                # Dangling symlinks & empty drive dirs removed; daemon JSONs deleted; container_only kept
+                self.assertFalse((pc_container / "Home").exists() or (pc_container / "Home").is_symlink())
+                self.assertFalse((pc_container / "WSL").exists() or (pc_container / "WSL").is_symlink())
+                self.assertFalse((pc_container / "C").exists())
+                self.assertEqual(list(daemons.glob("pc-*.json")), [])
+                reg_after = load_mounts_registry()
+                self.assertIn(str(pc_container.resolve()), reg_after)
+                self.assertNotIn(str((pc_container / "C").resolve()), reg_after)
+
+                # 2. `mount_single_machine_root` auto-detaches stale dead mounts when `pc` is unreachable
+                _populate_pc_mounts()
+                offline_ep = EndpointStatus(
+                    machine_id="pc", transport="unreachable", host="192.168.68.70", port=22, reachable=False, error="timed out"
+                )
+                with (
+                    patch("remote_fleet.mac_integration.Path.home", return_value=fake_home),
+                    patch("remote_fleet.mac_integration.platform.system", return_value="Darwin"),
+                    patch("remote_fleet.mac_integration._daemons_dir", return_value=daemons),
+                    patch("remote_fleet.mac_integration.get_macos_mount_table", side_effect=_current_mount_table),
+                    patch("remote_fleet.mac_integration.is_mounted", side_effect=lambda p: str(p.resolve()) in mounted_set),
+                    patch("remote_fleet.mac_integration.unmount_sshfs", side_effect=fake_unmount),
+                    patch("remote_fleet.mac_integration._safe_kill_rclone_daemon_pid", side_effect=fake_kill_daemon),
+                    patch.object(tr, "resolve_endpoint", return_value=offline_ep),
+                ):
+                    off_res = mount_single_machine_root(tr, pc, root)
+                self.assertFalse(off_res["ok"])
+                self.assertTrue(off_res.get("offline"))
+                self.assertTrue(off_res.get("detached_offline"))
+                self.assertEqual(len(mounted_set), 0)
+
+                # 3. Full `reconcile_mounts_once` PC restart & auto-reconnect state machine
+                _populate_pc_mounts(host="192.168.68.70")
+                online_ep = EndpointStatus(
+                    machine_id="pc", transport="lan", host="192.168.68.70", port=22, reachable=True, latency_ms=1.5
+                )
+                dhcp_ep = EndpointStatus(
+                    machine_id="pc", transport="lan", host="danlin-hud.local", port=22, reachable=True, latency_ms=2.1
+                )
+                states: dict[str, dict[str, object]] = {}
+                mount_calls: list[str] = []
+                probe_stems: list[str] = []
+                refreshed: list[list[Path]] = []
+
+                def fake_mount_root(
+                    transport_arg: FleetTransport, m: MachineConfig, base_d: Path, **kw: object
+                ) -> dict[str, object]:
+                    ep_now = transport_arg.resolve_endpoint(m)
+                    mount_calls.append(ep_now.host)
+                    _populate_pc_mounts(host=ep_now.host)
+                    return {"ok": True, "machine_id": m.id, "mount_point": str(base_d / m.id)}
+
+                def fake_probe_health(mp: Path, stem: str, **kw: object) -> str:
+                    probe_stems.append(stem)
+                    return probe_behavior["val"]
+
+                probe_behavior = {"val": "healthy"}
+                current_ep = {"ep": online_ep}
+
+                with (
+                    patch("remote_fleet.mac_integration.Path.home", return_value=fake_home),
+                    patch("remote_fleet.mac_integration.platform.system", return_value="Darwin"),
+                    patch("remote_fleet.mac_integration._daemons_dir", return_value=daemons),
+                    patch("remote_fleet.mac_integration.get_macos_mount_table", side_effect=_current_mount_table),
+                    patch("remote_fleet.mac_integration.is_mounted", side_effect=lambda p: str(p.resolve()) in mounted_set),
+                    patch("remote_fleet.mac_integration.unmount_sshfs", side_effect=fake_unmount),
+                    patch("remote_fleet.mac_integration._safe_kill_rclone_daemon_pid", side_effect=fake_kill_daemon),
+                    patch("remote_fleet.mac_integration.os.kill", return_value=None),
+                    patch("remote_fleet.mac_integration._probe_mount_health", side_effect=fake_probe_health),
+                    patch("remote_fleet.mac_integration.mount_single_machine_root", side_effect=fake_mount_root),
+                    patch("remote_fleet.mac_integration._refresh_finder_paths", side_effect=lambda ps: refreshed.append(list(ps))),
+                    patch("remote_fleet.mac_integration.cleanup_remote_fleet_cache", return_value={"removed_count": 0}),
+                    patch("remote_fleet.mac_integration.time.sleep", return_value=None),
+                    patch.object(tr, "fast_probe_all_endpoints", side_effect=lambda ms: {m.id: current_ep["ep"] for m in ms}),
+                    patch.object(tr, "resolve_endpoint", side_effect=lambda m, **kw: current_ep["ep"]),
+                ):
+                    # Tick A: Steady online -> ZERO mount calls, ZERO `_probe_mount_health`!
+                    t_a = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=100.0, force_health_check=False)
+                    self.assertEqual(t_a["actions"], [])
+                    self.assertFalse(t_a["needs_fast_recheck"])
+                    self.assertEqual(mount_calls, [])
+                    self.assertEqual(probe_stems, [])
+
+                    # Tick B: PC reboots -> 1st failed TCP probe sets `needs_fast_recheck=True`, does NOT detach yet
+                    current_ep["ep"] = offline_ep
+                    t_b = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=105.0)
+                    self.assertTrue(t_b["needs_fast_recheck"])
+                    self.assertEqual(t_b["actions"][0]["action"], "probe_missed")
+                    self.assertEqual(len(mounted_set), 3)
+
+                    # Tick C: 2nd failed TCP probe (~1.5s later) -> IMMEDIATELY detaches ALL PC mounts cleanly!
+                    t_c = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=106.5)
+                    self.assertFalse(t_c["needs_fast_recheck"])
+                    self.assertEqual(t_c["actions"][0]["action"], "detached_offline")
+                    self.assertEqual(len(mounted_set), 0)
+                    self.assertEqual(len(refreshed), 1)
+
+                    # Tick D: PC remains off -> ZERO retries, ZERO actions!
+                    t_d = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=111.5)
+                    self.assertEqual(t_d["actions"], [])
+                    self.assertEqual(mount_calls, [])
+
+                    # Tick E: PC boots back up with a NEW DHCP IP (`danlin-hud.local`) -> auto-mounts immediately!
+                    current_ep["ep"] = dhcp_ep
+                    t_e = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=140.0)
+                    self.assertEqual(t_e["actions"][0]["action"], "mounted_online")
+                    self.assertEqual(mount_calls, ["danlin-hud.local"])
+                    self.assertEqual(len(mounted_set), 3)
+                    self.assertEqual(len(refreshed), 2)
+
+                    # Tick F: Wake from sleep -> probes ONLY primary SSD `pc-C` (never spinning HDD `pc-D`!),
+                    # and when `pc-C` is unresponsive, detaches and remounts cleanly!
+                    probe_stems.clear()
+                    probe_behavior["val"] = "unresponsive"
+                    t_f = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=200.0, force_health_check=True)
+                    self.assertEqual(probe_stems, ["pc-C"])
+                    self.assertEqual(t_f["actions"][0]["action"], "remounted")
+                    self.assertEqual(len(mount_calls), 2)
+
+                    # Tick G: Failed mount backoff pauses retries, then resets immediately on offline -> online cycle!
+                    mounted_set.clear()
+                    for mf in daemons.glob("pc-*.json"):
+                        mf.unlink()
+                    with patch(
+                        "remote_fleet.mac_integration.mount_single_machine_root",
+                        return_value={"ok": False, "machine_id": "pc", "error": "sshd still booting"},
+                    ):
+                        t_g1 = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=300.0)
+                        self.assertEqual(t_g1["actions"][0]["action"], "mount_failed")
+                        self.assertEqual(t_g1["actions"][0]["retry_in_sec"], 10.0)
+                        # Within 10s backoff window -> skipped
+                        t_g2 = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=304.0)
+                        self.assertEqual(t_g2["actions"], [])
+                    # Cycle offline -> online resets backoff so reconnect happens immediately even at t=305!
+                    current_ep["ep"] = offline_ep
+                    reconcile_mounts_once(cfg, tr, root, root, states, now_mono=304.5)
+                    current_ep["ep"] = dhcp_ep
+                    t_g3 = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=305.0)
+                    self.assertEqual(t_g3["actions"][0]["action"], "mounted_online")
+
+                # 4. `stop_mount_watcher` never kills a recycled unrelated PID (e.g. Finder)
+                (fake_home / ".cache" / "remote-fleet" / "watcher.pid").write_text("99991\n", encoding="utf-8")
+                killed_watcher: list[int] = []
+
+                def fake_ps_finder(cmd: list[str], **kw: object) -> sp.CompletedProcess[str]:
+                    return sp.CompletedProcess(cmd, 0, stdout="/System/Library/CoreServices/Finder.app/Finder\n", stderr="")
+
+                with (
+                    patch("remote_fleet.mac_integration.os.kill", side_effect=lambda p, s: killed_watcher.append(p) if s != 0 else None),
+                    patch("remote_fleet.mac_integration.subprocess.run", side_effect=fake_ps_finder),
+                ):
+                    stopped_unrelated = stop_mount_watcher(home_dir=fake_home)
+                self.assertFalse(stopped_unrelated)
+                self.assertEqual(killed_watcher, [])
+            finally:
+                if old_cfg_dir is None:
+                    os.environ.pop("REMOTE_FLEET_CONFIG_DIR", None)
+                else:
+                    os.environ["REMOTE_FLEET_CONFIG_DIR"] = old_cfg_dir
+                if old_self is None:
+                    os.environ.pop("REMOTE_FLEET_SELF", None)
+                else:
+                    os.environ["REMOTE_FLEET_SELF"] = old_self
 
 
 if __name__ == "__main__":

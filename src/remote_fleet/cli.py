@@ -37,11 +37,14 @@ from remote_fleet.mac_integration import (
     discover_windows_wsl_targets,
     install_macos_launch_agent,
     install_macos_login_item_app,
+    is_mount_watcher_running,
     mount_all_machines,
+    stop_mount_watcher,
     sync_ssh_config,
     uninstall_macos_launch_agent,
     uninstall_macos_login_item_app,
     unmount_all_machines,
+    watch_fleet_mounts,
 )
 from remote_fleet.mcp_server import serve_stdio
 from remote_fleet.mount import (
@@ -893,6 +896,14 @@ def cmd_mount_all(args: argparse.Namespace) -> int:
                 entries = ", ".join(r.get("sample_entries") or ["Home"])
                 state = "already mounted" if r.get("already_mounted") else f"mounted via {r.get('engine')}"
                 print(f"  [OK]   {mid:<12} -> {r.get('mount_point')} ({entries} | {state})")
+        elif r.get("offline"):
+            if r.get("detached_offline"):
+                cnt = len(r.get("unmounted") or [])
+                print(
+                    f"  [OFF]  {mid:<12} -> offline (detached {cnt} stale mount(s); will auto-connect when powered on)"
+                )
+            else:
+                print(f"  [OFF]  {mid:<12} -> offline (will auto-connect when powered on)")
         else:
             print(f"  [WARN] {mid:<12} -> {r.get('error')}")
     if summary.get("sidebar_repaired"):
@@ -912,12 +923,23 @@ def cmd_mount_all(args: argparse.Namespace) -> int:
                 if login_res.get("login_item_registered")
                 else ("one-shot login launcher" if login_res.get("fallback_agent_installed") else "app ready")
             )
-            print(f"  [BOOT]  Auto-mount after reboot/login ready ({via}): {login_res['app_path']}")
-            if login_res.get("newly_created"):
+            print(f"  [BOOT]  Auto-mount & on-demand watcher ready ({via}): {login_res['app_path']}")
+            watcher_running = is_mount_watcher_running()
+            if login_res.get("newly_created") or not watcher_running:
                 _trigger_login_app_first_run(str(login_res["app_path"]))
                 print(
+                    "  [WATCH] Started on-demand mount watcher (auto-disconnects offline machines in ~5s, "
+                    "auto-reconnects when powered back on)."
+                )
+            else:
+                print(
+                    "  [WATCH] On-demand mount watcher active (auto-disconnects offline machines in ~5s, "
+                    "auto-reconnects when powered back on)."
+                )
+            if login_res.get("newly_created"):
+                print(
                     "  [ACTION] If macOS prompts to allow 'Remote Fleet Mount' to access your external volume "
-                    "or local network, click Allow once — future reboots/logins will mount automatically."
+                    "or local network, click Allow once — future reboots and PC restarts will connect/disconnect automatically."
                 )
         elif login_res.get("error"):
             print(f"  [WARN]  Could not install login auto-mount app: {login_res['error']}")
@@ -959,6 +981,28 @@ def cmd_unmount_all(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_watch_mounts(args: argparse.Namespace) -> int:
+    if getattr(args, "stop", False):
+        stopped = stop_mount_watcher()
+        print("Stopped on-demand mount watcher." if stopped else "On-demand mount watcher is not running.")
+        return 0
+    if getattr(args, "status", False):
+        running = is_mount_watcher_running()
+        print("On-demand mount watcher: running" if running else "On-demand mount watcher: stopped")
+        return 0 if running else 1
+    base = Path(args.dir).expanduser() if args.dir else None
+    from_login_app = bool(getattr(args, "from_login_app", False))
+    once = bool(getattr(args, "once", False))
+    interval = float(getattr(args, "interval", 5.0) or 5.0)
+    return watch_fleet_mounts(
+        base_dir=base,
+        interval_sec=interval,
+        from_login_app=from_login_app,
+        once=once,
+        log_fn=(None if from_login_app else print),
+    )
+
+
 def cmd_setup_mac(args: argparse.Namespace) -> int:
     print("=== Step 1/4: Discovering Tailscale peers (if active) & loading fleet config ===")
     ts_nodes = query_tailscale_nodes()
@@ -989,6 +1033,8 @@ def cmd_setup_mac(args: argparse.Namespace) -> int:
             if r.get("wsl_mounts"):
                 wsl_note = " (WSL: " + ", ".join(f"{w['mount_name']} -> {w['distro']}" for w in r["wsl_mounts"]) + ")"
             print(f"  [MOUNT] {mid:<12} -> {r.get('mount_point')}{wsl_note}")
+        elif r.get("offline"):
+            print(f"  [OFF]   {mid:<12} -> offline (will auto-connect when powered on)")
         else:
             print(f"  [INFO]  {mid:<12} -> {r.get('error')}")
 
@@ -999,8 +1045,10 @@ def cmd_setup_mac(args: argparse.Namespace) -> int:
         else:
             login_res = install_macos_login_item_app(base_dir=mount_dir)
             if login_res.get("ok"):
-                print(f"\nInstalled one-shot macOS reboot/login auto-mounter (zero polling): {login_res['app_path']}")
-                if login_res.get("newly_created"):
+                print(
+                    f"\nInstalled macOS on-demand mount watcher app (auto-connects/disconnects): {login_res['app_path']}"
+                )
+                if login_res.get("newly_created") or not is_mount_watcher_running():
                     _trigger_login_app_first_run(str(login_res["app_path"]))
             elif login_res.get("error"):
                 print(f"\n[WARN] Could not install login auto-mount app: {login_res['error']}")
@@ -1186,9 +1234,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_mall.add_argument("--from-login-app", action="store_true", help=argparse.SUPPRESS)
     p_mall.set_defaults(func=cmd_mount_all)
 
-    p_umall = sub.add_parser("unmount-all", help="Unmount all ~/RemoteComputers/<machine> mounts")
+    p_umall = sub.add_parser("unmount-all", help="Unmount all ~/RemoteComputers/<machine> mounts and stop watcher")
     p_umall.add_argument("--dir", help="Mount root directory (default: ~/RemoteComputers)")
     p_umall.set_defaults(func=cmd_unmount_all)
+
+    p_wm = sub.add_parser(
+        "watch-mounts",
+        help="Run lightweight on-demand mount watcher (auto-disconnects offline PCs, auto-reconnects when online)",
+    )
+    p_wm.add_argument("--dir", help="Mount root directory (default: ~/RemoteComputers)")
+    p_wm.add_argument("--interval", type=float, default=5.0, help="TCP probe interval in seconds (default: 5.0)")
+    p_wm.add_argument("--once", action="store_true", help="Run a single reconciliation tick and exit")
+    p_wm.add_argument("--stop", action="store_true", help="Stop any running background mount watcher")
+    p_wm.add_argument("--status", action="store_true", help="Check whether the background mount watcher is running")
+    p_wm.add_argument("--from-login-app", action="store_true", help=argparse.SUPPRESS)
+    p_wm.set_defaults(func=cmd_watch_mounts)
 
     p_clean = sub.add_parser(
         "clean",
@@ -1203,7 +1263,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="All-in-one Mac setup: install into all harnesses, configure ~/.ssh/config, and mount ~/RemoteComputers/",
     )
     p_mac.add_argument("--dir", help="Mount root directory (default: ~/RemoteComputers)")
-    p_mac.add_argument("--autostart", action="store_true", help="Install one-shot macOS login app (default enabled; zero polling)")
+    p_mac.add_argument(
+        "--autostart",
+        action="store_true",
+        help="Install macOS on-demand mount watcher app (default enabled)",
+    )
     p_mac.add_argument("--no-autostart", action="store_true", help="Disable/remove macOS login auto-mount app")
     p_mac.set_defaults(func=cmd_setup_mac)
 

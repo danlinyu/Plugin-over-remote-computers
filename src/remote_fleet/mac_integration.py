@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import errno
 import json
 import os
@@ -17,7 +19,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 import uuid
 
 try:
@@ -31,9 +33,11 @@ from remote_fleet.config import (
     TailscaleNodeInfo,
     _parse_wsl_drive_spec,
     format_wsl_path,
+    get_config_path,
     is_local_tailscale_running,
     is_self_machine,
     is_tailscale_only_host,
+    load_fleet_config,
     load_mounts_registry,
     parse_wsl_path,
     save_mounts_registry,
@@ -56,7 +60,7 @@ LAUNCH_AGENT_LABEL = "com.remote-fleet.automount"
 LOGIN_APP_NAME = "Remote Fleet Mount"
 LOGIN_APP_BUNDLE_ID = "com.remote-fleet.login-mount"
 LOGIN_APP_EXECUTABLE = "RemoteFleetMount"
-LOGIN_APP_VERSION = "v1"
+LOGIN_APP_VERSION = "v2"
 LOGIN_FALLBACK_AGENT_LABEL = "com.remote-fleet.login-mount"
 
 
@@ -409,10 +413,11 @@ def _wait_tcp_ready(port: int, proc: subprocess.Popen[Any], timeout_sec: float =
     return False
 
 
-# Schema v3: IPv4 127.0.0.1:/ + vers=3,proto=tcp,deadtimeout=0,mutejukebox,noquota,noatime,acreg*/acdir*,
-# tighter `--sftp-idle-timeout 5m` (prevents stale idle TCP sockets), longer `--dir-cache-time` (prevents
-# waking parked HDDs), and Spotlight `.metadata_never_index` containers.
-DAEMON_SCHEMA_VERSION = 3
+# Schema v4: IPv4 127.0.0.1:/ + vers=3,proto=tcp,soft,intr,timeo=150,retrans=2,deadtimeout=45,mutejukebox,
+# noquota,noatime,acreg*/acdir*, tighter `--sftp-idle-timeout 5m` (prevents stale idle TCP sockets),
+# `--vfs-cache-max-size 256M`, longer `--dir-cache-time` (prevents waking parked HDDs), Spotlight
+# `.metadata_never_index` containers, and on-demand offline auto-detach / online auto-reconnect lifecycle.
+DAEMON_SCHEMA_VERSION = 4
 
 
 def _probe_mount_health(
@@ -743,12 +748,14 @@ def _mount_sftp_directory(
             if _wait_tcp_ready(nfs_port, proc, timeout_sec=10.0):
                 # Hardened IPv4 TCP NFSv3 mount:
                 # - 127.0.0.1:/ + vers=3,proto=tcp avoids IPv6 ::1 / mDNS delays & v4 negotiation.
-                # - soft,intr,deadtimeout=0,mutejukebox prevents Finder wedges, auto-force-unmounts, and jukebox popups.
+                # - soft,intr,timeo=150,retrans=2,deadtimeout=45,mutejukebox gives 15s per RPC (enough for parked HDD
+                #   spin-up or cold WSL2 boot) while guaranteeing kernel-level auto-detach if a machine drops offline
+                #   even when no watcher is running — never stalling Finder for minutes or spamming disconnect alerts.
                 # - noquota,noatime + acreg*/acdir* avoids redundant RQUOTA/atime/GETATTR RPC storms on idle mounts.
                 # - Never pass `nobrowse`: Finder/NSOpenPanel hides `nobrowse` child mountpoints inside containers.
                 nfs_opts = (
                     f"vers=3,proto=tcp,port={nfs_port},mountport={nfs_port},"
-                    "soft,intr,timeo=600,retrans=2,deadtimeout=0,mutejukebox,"
+                    "soft,intr,timeo=150,retrans=2,deadtimeout=45,mutejukebox,"
                     "nolocks,locallocks,noquota,noatime,nfc,"
                     "acregmin=5,acregmax=60,acdirmin=15,acdirmax=120,"
                     "rsize=131072,wsize=131072"
@@ -2045,19 +2052,30 @@ def _probe_wsl_distro_sftp_server(machine: MachineConfig, host: str, distro: str
 
     d_arg = f'"{clean_distro}"' if any(c.isspace() for c in clean_distro) else clean_distro
     probe_cmd = f"C:\\Windows\\System32\\wsl.exe -d {d_arg} -e ls -1 " + " ".join(_WSL_SFTP_SERVER_CANDIDATES)
-    try:
-        proc = subprocess.run(
-            [*ssh_base, probe_cmd],
-            capture_output=True,
-            timeout=12,
-            check=False,
-        )
-    except (subprocess.TimeoutExpired, OSError) as exc:
+    proc: Optional[subprocess.CompletedProcess[bytes]] = None
+    last_exc: Optional[Exception] = None
+    for _attempt in range(2):
+        try:
+            proc = subprocess.run(
+                [*ssh_base, probe_cmd],
+                capture_output=True,
+                timeout=25,
+                check=False,
+            )
+            last_exc = None
+            break
+        except subprocess.TimeoutExpired as exc:
+            last_exc = exc
+            time.sleep(1.5)
+        except OSError as exc:
+            last_exc = exc
+            break
+    if proc is None:
         return {
             "ok": False,
             "sftp_server": "",
             "sftp_server_command": "",
-            "error": f"Timed out probing WSL distro '{clean_distro}': {exc}",
+            "error": f"Timed out probing WSL distro '{clean_distro}': {last_exc}",
         }
 
     out_text = _decode_windows_cli_bytes(proc.stdout)
@@ -2234,6 +2252,256 @@ def discover_windows_wsl_targets(machine: MachineConfig, host: str) -> List[Dict
     return targets
 
 
+def _refresh_finder_paths(paths: List[Path]) -> None:
+    """Ask macOS Finder to refresh window listings for `paths` without blocking."""
+    if platform.system().lower() != "darwin" or not paths or not shutil.which("osascript"):
+        return
+    seen: Set[str] = set()
+    script_lines: List[str] = []
+    for p in paths:
+        p_str = str(p)
+        if not p_str or p_str in seen:
+            continue
+        seen.add(p_str)
+        esc_p = p_str.replace("\\", "\\\\").replace('"', '\\"')
+        script_lines.append(
+            f'tell application "Finder" to if exists (POSIX file "{esc_p}" as alias) then update (POSIX file "{esc_p}" as alias)'
+        )
+    if not script_lines:
+        return
+    try:
+        subprocess.run(
+            ["osascript", "-e", "\n".join(script_lines)],
+            capture_output=True,
+            timeout=4,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+
+def _get_machine_daemon_metas(
+    machine_id: str,
+    container_dir: Optional[Path] = None,
+) -> List[Tuple[str, Path, Dict[str, Any]]]:
+    """Return `(log_stem, meta_path, meta_dict)` entries recorded for `machine_id` (zero blocking I/O)."""
+    daemons = _daemons_dir()
+    if not daemons.is_dir():
+        return []
+    container_prefix = (
+        normalize_mount_path(str(safe_lexical_resolve(container_dir)))
+        if container_dir is not None
+        else ""
+    )
+    candidates: List[Path] = sorted(daemons.glob(f"{machine_id}-*.json"))
+    legacy_single = daemons / f"{machine_id}.json"
+    if legacy_single.is_file():
+        candidates.append(legacy_single)
+
+    out: List[Tuple[str, Path, Dict[str, Any]]] = []
+    for mf in candidates:
+        try:
+            meta = json.loads(mf.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+        if not isinstance(meta, dict):
+            meta = {}
+        mp_str = str(meta.get("mount_point") or "")
+        if container_prefix and mp_str:
+            mp_norm = normalize_mount_path(mp_str)
+            mp_lex = normalize_mount_path(str(safe_lexical_resolve(Path(mp_str))))
+            if not (
+                mp_norm == container_prefix
+                or mp_norm.startswith(container_prefix + "/")
+                or mp_lex == container_prefix
+                or mp_lex.startswith(container_prefix + "/")
+            ):
+                continue
+        out.append((mf.stem, mf, meta))
+    return out
+
+
+def _machine_has_active_mounts(
+    machine_id: str,
+    container_dir: Path,
+    mount_table: Optional[Dict[str, str]] = None,
+) -> bool:
+    """Non-blocking check whether `machine_id` currently has any active OS mount under `container_dir`."""
+    _ = machine_id
+    resolved_dir = safe_lexical_resolve(container_dir)
+    container_prefix = normalize_mount_path(str(resolved_dir))
+
+    table = mount_table if mount_table is not None else get_macos_mount_table()
+    if table is not None:
+        for mp_str in table.keys():
+            mp_norm = normalize_mount_path(mp_str)
+            if mp_norm == container_prefix or mp_norm.startswith(container_prefix + "/"):
+                return True
+        return False
+
+    if is_mounted(resolved_dir):
+        return True
+    if resolved_dir.is_dir():
+        try:
+            for child in resolved_dir.iterdir():
+                if not child.is_symlink() and child.is_dir() and is_mounted(child):
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def unmount_machine_mounts(
+    machine_id: str,
+    container_dir: Path,
+) -> Dict[str, Any]:
+    """Cleanly detach all active mounts and backing `rclone serve nfs` daemons for ONE remote machine.
+
+    CRITICAL SAFETY INVARIANTS:
+    - Always unmount (`diskutil unmount force` / `umount -f`) BEFORE sending `SIGTERM` to `rclone` daemons
+      so macOS never pops up `"Server connections interrupted"` alerts.
+    - NEVER delete `container_dir` (`~/RemoteComputers/<machine_id>`) itself so its permanent APFS FileID
+      stays immortal for macOS Finder & `NSOpenPanel` Sidebar Favorites.
+    """
+    resolved_dir = safe_lexical_resolve(container_dir)
+    container_prefix = normalize_mount_path(str(resolved_dir))
+    daemon_metas = _get_machine_daemon_metas(machine_id, resolved_dir)
+
+    mounted_by_norm: Dict[str, str] = {}
+    table = get_macos_mount_table()
+    if table is not None:
+        for mp_str in table.keys():
+            mp_norm = normalize_mount_path(mp_str)
+            if mp_norm == container_prefix or mp_norm.startswith(container_prefix + "/"):
+                mounted_by_norm[mp_norm] = mp_str
+    else:
+        if is_mounted(resolved_dir):
+            mounted_by_norm[container_prefix] = str(resolved_dir)
+        if resolved_dir.is_dir():
+            try:
+                for child in sorted(resolved_dir.iterdir()):
+                    if not child.is_symlink() and child.is_dir() and is_mounted(child):
+                        mounted_by_norm[normalize_mount_path(str(child))] = str(child)
+            except OSError:
+                pass
+
+    for _stem, _mf, meta in daemon_metas:
+        mp_str = str(meta.get("mount_point") or "").strip()
+        if not mp_str:
+            continue
+        mp_norm = normalize_mount_path(mp_str)
+        if mp_norm not in mounted_by_norm and is_mounted(Path(mp_str)):
+            mounted_by_norm[mp_norm] = mp_str
+
+    # Group by path depth (deepest first); unmount sibling drive mounts in parallel (up to 4 at once)
+    depth_groups: Dict[int, List[str]] = {}
+    for mp_str in mounted_by_norm.values():
+        depth = len(Path(mp_str).parts)
+        depth_groups.setdefault(depth, []).append(mp_str)
+
+    unmounted_paths: List[str] = []
+    still_mounted: List[str] = []
+    for depth in sorted(depth_groups.keys(), reverse=True):
+        group = sorted(depth_groups[depth], key=len, reverse=True)
+        if len(group) == 1:
+            mp = group[0]
+            res = unmount_sshfs(Path(mp))
+            if res.get("ok") and not is_mounted(Path(mp)):
+                unmounted_paths.append(mp)
+            elif is_mounted(Path(mp)):
+                still_mounted.append(mp)
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, len(group))) as pool:
+                futs = {mp: pool.submit(unmount_sshfs, Path(mp)) for mp in group}
+                for mp, fut in futs.items():
+                    try:
+                        res = fut.result()
+                    except Exception:
+                        res = {"ok": False}
+                    if res.get("ok") and not is_mounted(Path(mp)):
+                        unmounted_paths.append(mp)
+                    elif is_mounted(Path(mp)):
+                        still_mounted.append(mp)
+
+    still_mounted_norms = {normalize_mount_path(p) for p in still_mounted}
+    if platform.system().lower() == "darwin":
+        table_after = get_macos_mount_table()
+        if table_after is not None:
+            for mp_str in table_after.keys():
+                mp_norm = normalize_mount_path(mp_str)
+                if mp_norm == container_prefix or mp_norm.startswith(container_prefix + "/"):
+                    still_mounted_norms.add(mp_norm)
+                    if mp_str not in still_mounted:
+                        still_mounted.append(mp_str)
+
+    # Terminate backing `rclone serve nfs` daemons strictly AFTER their mounts are detached
+    stopped_daemons = 0
+    for _stem, mf, meta in daemon_metas:
+        mp_str = str(meta.get("mount_point") or "")
+        mp_norm = normalize_mount_path(mp_str) if mp_str else ""
+        if mp_norm and mp_norm in still_mounted_norms:
+            continue
+        pid = 0
+        try:
+            pid = int(meta.get("pid") or 0)
+        except (TypeError, ValueError):
+            pid = 0
+        if pid > 0:
+            _safe_kill_rclone_daemon_pid(pid)
+            stopped_daemons += 1
+        try:
+            mf.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    # Clean up convenience symlinks (`Home`, `WSL`, `Projects`, `Workspace`) and empty unmounted drive dirs
+    # inside `resolved_dir`, while ALWAYS preserving `resolved_dir` itself (immortal APFS Sidebar inode!).
+    if resolved_dir.is_dir() and not is_mounted(resolved_dir):
+        try:
+            for child in list(resolved_dir.iterdir()):
+                if child.name in (".DS_Store", ".metadata_never_index"):
+                    continue
+                if child.is_symlink():
+                    if child.name in ("Home", "WSL", "Projects", "Workspace"):
+                        try:
+                            child.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                elif child.is_dir() and not is_mounted(child):
+                    _cleanup_unmounted_empty_dir(child)
+        except OSError:
+            pass
+
+    # Prune dead child mounts for `machine_id` from `mounts.json` (preserving container_only entry)
+    try:
+        reg = load_mounts_registry()
+        changed = False
+        for key in list(reg.keys()):
+            info = reg.get(key)
+            if not isinstance(info, dict) or str(info.get("machine_id") or "") != machine_id:
+                continue
+            if info.get("container_only") == "1":
+                continue
+            key_norm = normalize_mount_path(key)
+            if key_norm not in still_mounted_norms and (
+                key_norm == container_prefix or key_norm.startswith(container_prefix + "/")
+            ):
+                reg.pop(key, None)
+                changed = True
+        if changed:
+            save_mounts_registry(reg)
+    except Exception:
+        pass
+
+    return {
+        "ok": not still_mounted,
+        "machine_id": machine_id,
+        "unmounted": sorted(unmounted_paths),
+        "still_mounted": sorted(still_mounted),
+        "stopped_daemons": stopped_daemons,
+    }
+
+
 def mount_single_machine_root(
     transport: FleetTransport,
     machine: MachineConfig,
@@ -2276,7 +2544,18 @@ def mount_single_machine_root(
         }
 
     if not ep.reachable:
-        return {"ok": False, "machine_id": machine.id, "error": f"Unreachable ({ep.error})"}
+        out_off: Dict[str, Any] = {
+            "ok": False,
+            "offline": True,
+            "machine_id": machine.id,
+            "error": f"Unreachable ({ep.error})",
+        }
+        if _machine_has_active_mounts(machine.id, mount_point) or _get_machine_daemon_metas(machine.id, mount_point):
+            detach = unmount_machine_mounts(machine.id, mount_point)
+            if detach.get("unmounted") or detach.get("stopped_daemons"):
+                out_off["detached_offline"] = True
+                out_off["unmounted"] = detach.get("unmounted", [])
+        return out_off
 
     # For Windows PCs, NEVER spawn `powershell.exe` over SSH to discover drives!
     # Use 100% pure SFTP (`sftp -b -` / `rclone lsf`) + direct `reg.exe`/`wsl.exe` WSL discovery.
@@ -2555,6 +2834,7 @@ def mount_all_machines(
             r.get("ok") and not r.get("already_mounted") and not r.get("skipped")
             for r in results
         )
+        any_detached = any(bool(r.get("detached_offline")) for r in results)
 
         sidebar_info: Dict[str, Any] = {"repaired": False}
         if platform.system().lower() == "darwin" and remote_ids and (not non_interactive or newly_mounted):
@@ -2564,13 +2844,8 @@ def mount_all_machines(
                 dismiss_stuck_panels=not non_interactive,
             )
 
-        # Refresh macOS Finder windows (`~/RemoteComputers` and `~/RemoteComputers/<id>`) when new mounts appear
-        if (
-            platform.system().lower() == "darwin"
-            and shutil.which("osascript")
-            and newly_mounted
-            and not sidebar_info.get("repaired")
-        ):
+        # Refresh macOS Finder windows (`~/RemoteComputers` and `~/RemoteComputers/<id>`) on mount/detach changes
+        if (newly_mounted or any_detached) and not sidebar_info.get("repaired"):
             refresh_targets = [root]
             if raw_root != root and raw_root.exists():
                 refresh_targets.append(raw_root)
@@ -2578,21 +2853,7 @@ def mount_all_machines(
                 cand = root / mid
                 if not is_mounted(cand) and cand.is_dir():
                     refresh_targets.append(cand)
-            script_lines = []
-            for p in refresh_targets:
-                esc_p = str(p).replace("\\", "\\\\").replace('"', '\\"')
-                script_lines.append(
-                    f'tell application "Finder" to if exists (POSIX file "{esc_p}" as alias) then update (POSIX file "{esc_p}" as alias)'
-                )
-            try:
-                subprocess.run(
-                    ["osascript", "-e", "\n".join(script_lines)],
-                    capture_output=True,
-                    timeout=4,
-                    check=False,
-                )
-            except (subprocess.TimeoutExpired, OSError):
-                pass
+            _refresh_finder_paths(refresh_targets)
 
         clean_info: Optional[Dict[str, Any]] = None
         if not non_interactive:
@@ -2617,6 +2878,7 @@ def mount_all_machines(
 
 
 def unmount_all_machines(base_dir: Optional[Path] = None) -> Dict[str, Any]:
+    watcher_stopped = stop_mount_watcher()
     root, raw_root = _resolve_mount_root(base_dir)
     prefixes = {normalize_mount_path(str(root)), normalize_mount_path(str(raw_root))}
     results = []
@@ -2681,9 +2943,561 @@ def unmount_all_machines(base_dir: Optional[Path] = None) -> Dict[str, Any]:
                 _kill_orphan_rclone_serve_daemons(set())
 
         clean_summary = cleanup_remote_fleet_cache()
-        return {"base_dir": str(root), "results": results, "cleaned": clean_summary}
+        return {
+            "base_dir": str(root),
+            "watcher_stopped": watcher_stopped,
+            "results": results,
+            "cleaned": clean_summary,
+        }
     finally:
         if fcntl is not None:
+            try:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        lock_fp.close()
+
+
+def _is_matching_pid_alive(pid: int, required_tokens: Tuple[str, ...]) -> bool:
+    """Return True iff `pid` is alive and its command line contains all `required_tokens` (guards recycled PIDs)."""
+    if pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    ps_bin = "/bin/ps" if os.path.exists("/bin/ps") else shutil.which("ps")
+    if not ps_bin:
+        return True
+    try:
+        chk = subprocess.run(
+            [ps_bin, "-p", str(pid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    if chk.returncode != 0:
+        return False
+    cmdline = chk.stdout.strip().lower()
+    if not cmdline:
+        return False
+    return all(tok.lower() in cmdline for tok in required_tokens)
+
+
+def is_mount_watcher_running(home_dir: Optional[Path] = None) -> bool:
+    """Return True iff an on-demand `watch-mounts` watcher (or `RemoteFleetMount` host) is currently running."""
+    home = (home_dir or Path.home()).expanduser().resolve()
+    cache_root = home / ".cache" / "remote-fleet"
+    checks = (
+        (cache_root / "watcher.pid", ("remote_fleet", "watch-mounts")),
+        (cache_root / "watcher-app.pid", (LOGIN_APP_EXECUTABLE.lower(),)),
+    )
+    for pid_file, tokens in checks:
+        if not pid_file.is_file():
+            continue
+        try:
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
+        except Exception:
+            continue
+        if _is_matching_pid_alive(pid, tokens):
+            return True
+    return False
+
+
+def stop_mount_watcher(home_dir: Optional[Path] = None) -> bool:
+    """Cleanly stop any running `Remote Fleet Mount` host app and `fleet watch-mounts` daemon."""
+    home = (home_dir or Path.home()).expanduser().resolve()
+    cache_root = home / ".cache" / "remote-fleet"
+    stopped = False
+    # Stop the Swift host app FIRST so it does not respawn Python `watch-mounts`
+    targets = (
+        (cache_root / "watcher-app.pid", (LOGIN_APP_EXECUTABLE.lower(),)),
+        (cache_root / "watcher.pid", ("remote_fleet", "watch-mounts")),
+    )
+    for pid_file, tokens in targets:
+        if not pid_file.is_file():
+            continue
+        pid = 0
+        try:
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
+        except Exception:
+            pid = 0
+        if pid > 0 and _is_matching_pid_alive(pid, tokens):
+            try:
+                os.kill(pid, signal.SIGTERM)
+                stopped = True
+            except OSError:
+                pass
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if not _is_matching_pid_alive(pid, tokens):
+                    break
+                time.sleep(0.1)
+        try:
+            pid_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return stopped
+
+
+@contextmanager
+def _try_acquire_mount_lock(cache_dir: Optional[Path] = None) -> Iterator[bool]:
+    """Non-blocking `mount-all.lock` context manager so background watcher mutations never collide
+    with a manual `fleet mount-all` or `fleet unmount-all`."""
+    lock_dir = cache_dir or (Path.home() / ".cache" / "remote-fleet")
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_fp = open(lock_dir / "mount-all.lock", "w", encoding="utf-8")
+    acquired = False
+    try:
+        if fcntl is not None:
+            try:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except OSError:
+                acquired = False
+        else:
+            acquired = True
+        yield acquired
+    finally:
+        if acquired and fcntl is not None:
+            try:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        lock_fp.close()
+
+
+def _append_watcher_log(msg: str, home_dir: Optional[Path] = None) -> None:
+    """Write a timestamped line to `~/.cache/remote-fleet/watcher.log`, capped at 256 KB."""
+    home = (home_dir or Path.home()).expanduser().resolve()
+    log_dir = home / ".cache" / "remote-fleet"
+    log_file = log_dir / "watcher.log"
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        if log_file.is_file() and log_file.stat().st_size > 262144:
+            log_file.write_text("", encoding="utf-8")
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
+        with open(log_file, "a", encoding="utf-8") as fp:
+            fp.write(f"[{ts}] {msg}\n")
+    except OSError:
+        pass
+
+
+def _primary_mount_for_machine(
+    machine: MachineConfig,
+    daemon_metas: List[Tuple[str, Path, Dict[str, Any]]],
+) -> Optional[Tuple[str, Path, Dict[str, Any]]]:
+    """Pick ONLY the fast primary mount (`C` on Windows SSD, `Home` on Linux) for health probing
+    so secondary parked spinning HDDs (`D`..`L`) are never woken up."""
+    if not daemon_metas:
+        return None
+    preferred_stem = f"{machine.id}-C" if machine.os == "windows" else f"{machine.id}-Home"
+    for stem, _mf, meta in daemon_metas:
+        if stem == preferred_stem and meta.get("mount_point"):
+            return stem, Path(str(meta["mount_point"])), meta
+    for stem, _mf, meta in daemon_metas:
+        if meta.get("mount_point"):
+            return stem, Path(str(meta["mount_point"])), meta
+    return None
+
+
+def reconcile_mounts_once(
+    config: FleetConfig,
+    transport: FleetTransport,
+    root: Path,
+    raw_root: Path,
+    machine_states: Dict[str, Dict[str, Any]],
+    *,
+    now_mono: Optional[float] = None,
+    force_health_check: bool = False,
+    offline_fail_threshold: int = 2,
+    reconnect_settle_sec: float = 2.0,
+    from_login_app: bool = False,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    """Run one zero-SSH-while-idle lifecycle reconciliation tick across all remote machines.
+
+    - Steady online: pure TCP port-22 SYN probe ONLY (~1-5ms); ZERO SSH, ZERO SFTP, ZERO HDD spin-ups!
+    - Machine goes offline/reboots: after `offline_fail_threshold` (2) consecutive TCP failures (~5-8s,
+      faster than macOS's 12s disconnect banner), cleanly detaches ALL mounts and stops `rclone` daemons
+      while preserving permanent APFS container folders for Finder Sidebar Favorites.
+    - Machine stays offline: ZERO retries, ZERO popups, ZERO log spam; backoff stays reset.
+    - Machine comes back online: waits `reconnect_settle_sec` then automatically remounts everything
+      fresh (picking up any DHCP IP change + cold WSL2 boot!) and refreshes Finder.
+    - Mac wakes from sleep or brief blip: probes ONLY primary mount (`C` or `Home`) and repairs if stale.
+    """
+    _ = from_login_app
+    now = time.monotonic() if now_mono is None else float(now_mono)
+    unready_vol = _external_volume_not_ready(root)
+    if unready_vol is not None:
+        return {
+            "ok": True,
+            "waiting_for_volume": str(unready_vol),
+            "actions": [],
+            "needs_fast_recheck": False,
+        }
+
+    remote_machines = [m for m in config.machines if not is_self_machine(m, transport.tailscale_self)]
+    if not remote_machines:
+        return {"ok": True, "actions": [], "needs_fast_recheck": False}
+
+    mount_table = get_macos_mount_table()
+    ep_map = transport.fast_probe_all_endpoints(remote_machines)
+
+    actions: List[Dict[str, Any]] = []
+    finder_refresh_paths: List[Path] = []
+    needs_fast_recheck = False
+    detached_any = False
+
+    for m in remote_machines:
+        container_dir = safe_lexical_resolve(root / m.id)
+        ep = ep_map[m.id]
+        st = machine_states.setdefault(
+            m.id,
+            {
+                "fail_count": 0,
+                "next_retry_at": 0.0,
+                "retry_backoff_sec": 0.0,
+                "last_status": "unknown",
+                "last_host": "",
+            },
+        )
+        daemon_metas = _get_machine_daemon_metas(m.id, container_dir)
+        has_mounts = _machine_has_active_mounts(m.id, container_dir, mount_table=mount_table)
+
+        # If macOS kernel `deadtimeout` or user clicked Disconnect, sweep orphaned `rclone` daemons cleanly
+        if not has_mounts and daemon_metas:
+            with _try_acquire_mount_lock() as locked:
+                if locked:
+                    unmount_machine_mounts(m.id, container_dir)
+                    daemon_metas = []
+
+        # CASE 1: Currently MOUNTED & TCP REACHABLE
+        if has_mounts and ep.reachable:
+            prev_fails = int(st.get("fail_count") or 0)
+            st["fail_count"] = 0
+            st["retry_backoff_sec"] = 0.0
+            st["next_retry_at"] = 0.0
+
+            need_probe = bool(force_health_check or prev_fails > 0 or not daemon_metas)
+            dead_or_outdated = False
+            if daemon_metas:
+                for _stem, _mf, meta in daemon_metas:
+                    try:
+                        schema_ver = int(meta.get("schema") or 0)
+                    except (TypeError, ValueError):
+                        schema_ver = 0
+                    if schema_ver < DAEMON_SCHEMA_VERSION:
+                        dead_or_outdated = True
+                        break
+                    meta_host = str(meta.get("host") or "")
+                    if meta_host and ep.host and meta_host != ep.host:
+                        if is_tailscale_only_host(meta_host) and not is_tailscale_only_host(ep.host):
+                            dead_or_outdated = True
+                            break
+                        need_probe = True
+                    try:
+                        pid = int(meta.get("pid") or 0)
+                    except (TypeError, ValueError):
+                        pid = 0
+                    if pid <= 0:
+                        dead_or_outdated = True
+                        break
+                    try:
+                        os.kill(pid, 0)
+                    except OSError:
+                        dead_or_outdated = True
+                        break
+
+            if dead_or_outdated or need_probe:
+                needs_repair = dead_or_outdated
+                if not needs_repair:
+                    primary = _primary_mount_for_machine(m, daemon_metas)
+                    if primary is None:
+                        needs_repair = True
+                    else:
+                        p_stem, p_mp, _p_meta = primary
+                        health = _probe_mount_health(p_mp, p_stem, timeout_sec=5.0, expected_host=ep.host)
+                        if health != "healthy":
+                            needs_repair = True
+
+                if needs_repair:
+                    with _try_acquire_mount_lock() as locked:
+                        if locked:
+                            if log_fn:
+                                log_fn(f"{m.id}: stale/unhealthy mount detected while online ({ep.host}); remounting cleanly")
+                            unmount_machine_mounts(m.id, container_dir)
+                            transport.resolve_endpoint(m, force_refresh=True)
+                            res = mount_single_machine_root(transport, m, root, from_login_app=False)
+                            if res.get("ok"):
+                                st["last_status"] = "mounted"
+                                st["last_host"] = ep.host
+                                finder_refresh_paths.extend([root, container_dir])
+                                actions.append({"machine_id": m.id, "action": "remounted", "host": ep.host})
+                            else:
+                                next_b = 120.0 if res.get("permission_denied") else 10.0
+                                st["retry_backoff_sec"] = next_b
+                                st["next_retry_at"] = now + next_b
+                                st["last_status"] = "error"
+                                actions.append(
+                                    {"machine_id": m.id, "action": "remount_failed", "error": res.get("error")}
+                                )
+                            continue
+
+            st["last_status"] = "mounted"
+            st["last_host"] = ep.host
+            continue
+
+        # CASE 2: Currently MOUNTED & TCP UNREACHABLE -> fast confirm then clean auto-detach!
+        if has_mounts and not ep.reachable:
+            st["fail_count"] = int(st.get("fail_count") or 0) + 1
+            if st["fail_count"] < max(1, int(offline_fail_threshold)):
+                needs_fast_recheck = True
+                actions.append(
+                    {
+                        "machine_id": m.id,
+                        "action": "probe_missed",
+                        "fail_count": st["fail_count"],
+                    }
+                )
+            else:
+                with _try_acquire_mount_lock() as locked:
+                    if not locked:
+                        needs_fast_recheck = True
+                        continue
+                    detach = unmount_machine_mounts(m.id, container_dir)
+                    st["fail_count"] = 0
+                    st["retry_backoff_sec"] = 0.0
+                    st["next_retry_at"] = 0.0
+                    st["last_status"] = "offline"
+                    detached_any = True
+                    finder_refresh_paths.extend([root, container_dir])
+                    if log_fn:
+                        log_fn(
+                            f"{m.id}: went offline; detached {len(detach.get('unmounted') or [])} mount(s) "
+                            f"and stopped {detach.get('stopped_daemons', 0)} daemon(s)"
+                        )
+                    actions.append(
+                        {
+                            "machine_id": m.id,
+                            "action": "detached_offline",
+                            "unmounted": detach.get("unmounted", []),
+                            "stopped_daemons": detach.get("stopped_daemons", 0),
+                        }
+                    )
+            continue
+
+        # CASE 3: Currently UNMOUNTED & TCP REACHABLE -> auto-connect on demand!
+        if not has_mounts and ep.reachable:
+            if now < float(st.get("next_retry_at") or 0.0):
+                continue
+            was_offline = st.get("last_status") == "offline"
+            if was_offline and reconnect_settle_sec > 0:
+                time.sleep(reconnect_settle_sec)
+            with _try_acquire_mount_lock() as locked:
+                if not locked:
+                    continue
+                transport.resolve_endpoint(m, force_refresh=True)
+                res = mount_single_machine_root(transport, m, root, from_login_app=False)
+                if res.get("ok"):
+                    st["fail_count"] = 0
+                    st["retry_backoff_sec"] = 0.0
+                    st["next_retry_at"] = 0.0
+                    st["last_status"] = "mounted"
+                    st["last_host"] = ep.host
+                    finder_refresh_paths.extend([root, container_dir])
+                    if raw_root != root and raw_root.exists():
+                        finder_refresh_paths.append(raw_root)
+                    if log_fn:
+                        log_fn(f"{m.id}: came online ({ep.host}); mounted automatically")
+                    actions.append({"machine_id": m.id, "action": "mounted_online", "host": ep.host})
+                else:
+                    prev_b = float(st.get("retry_backoff_sec") or 0.0)
+                    if res.get("permission_denied"):
+                        next_b = 120.0
+                    else:
+                        next_b = 10.0 if prev_b <= 0 else min(120.0, prev_b * 2.0)
+                    st["retry_backoff_sec"] = next_b
+                    st["next_retry_at"] = now + next_b
+                    st["last_status"] = "error"
+                    if log_fn:
+                        log_fn(f"{m.id}: auto-mount attempt failed ({res.get('error')}); retrying in {int(next_b)}s")
+                    actions.append(
+                        {
+                            "machine_id": m.id,
+                            "action": "mount_failed",
+                            "error": res.get("error"),
+                            "retry_in_sec": next_b,
+                        }
+                    )
+            continue
+
+        # CASE 4: Currently UNMOUNTED & TCP UNREACHABLE -> stay quiet, reset backoff for instant reconnect
+        st["fail_count"] = 0
+        st["retry_backoff_sec"] = 0.0
+        st["next_retry_at"] = 0.0
+        st["last_status"] = "offline"
+
+    if detached_any:
+        try:
+            cleanup_remote_fleet_cache()
+        except Exception:
+            pass
+
+    if finder_refresh_paths:
+        _refresh_finder_paths(finder_refresh_paths)
+
+    return {
+        "ok": True,
+        "actions": actions,
+        "needs_fast_recheck": needs_fast_recheck,
+    }
+
+
+def watch_fleet_mounts(
+    base_dir: Optional[Path] = None,
+    interval_sec: float = 5.0,
+    from_login_app: bool = False,
+    once: bool = False,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> int:
+    """Run the lightweight on-demand mount lifecycle watcher.
+
+    Uses pure TCP port-22 probes (zero SSH/PowerShell/HDD-wakeup while idle) to automatically detach
+    mounts within seconds when a PC shuts down or restarts, and automatically remount them when it
+    comes back online or when macOS wakes from sleep.
+    """
+    cache_dir = Path.home() / ".cache" / "remote-fleet"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = cache_dir / "watcher.lock"
+    pid_path = cache_dir / "watcher.pid"
+
+    def _log(msg: str) -> None:
+        _append_watcher_log(msg)
+        if log_fn is not None:
+            log_fn(msg)
+
+    lock_fp = open(lock_path, "w", encoding="utf-8")
+    locked = False
+    try:
+        if not once and fcntl is not None:
+            try:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except OSError:
+                _log("Another watch-mounts instance is already running; exiting.")
+                return 0
+        if not once:
+            try:
+                pid_path.write_text(f"{os.getpid()}\n", encoding="utf-8")
+            except OSError:
+                pass
+
+        stop_event = threading.Event()
+        wake_event = threading.Event()
+        wake_signaled = {"flag": False}
+
+        if not once and threading.current_thread() is threading.main_thread():
+            def _on_stop(_signum: int, _frame: Any) -> None:
+                stop_event.set()
+                wake_event.set()
+
+            def _on_wake(_signum: int, _frame: Any) -> None:
+                wake_signaled["flag"] = True
+                wake_event.set()
+
+            try:
+                signal.signal(signal.SIGTERM, _on_stop)
+                signal.signal(signal.SIGINT, _on_stop)
+                if hasattr(signal, "SIGUSR1"):
+                    signal.signal(signal.SIGUSR1, _on_wake)
+            except Exception:
+                pass
+
+        cfg_path = get_config_path()
+
+        def _cfg_mtime() -> float:
+            try:
+                return float(cfg_path.stat().st_mtime) if cfg_path.is_file() else 0.0
+            except OSError:
+                return 0.0
+
+        last_cfg_mtime = _cfg_mtime()
+        cfg, ts_self = load_fleet_config(include_tailscale=True)
+        transport = FleetTransport(cfg, ts_self)
+        machine_states: Dict[str, Dict[str, Any]] = {}
+        first_tick = True
+        last_wall = time.time()
+        last_mono = time.monotonic()
+
+        if not once:
+            _log(f"On-demand mount watcher started (pid={os.getpid()}, interval={interval_sec:.1f}s)")
+
+        while not stop_event.is_set():
+            cur_mtime = _cfg_mtime()
+            if cur_mtime != last_cfg_mtime:
+                last_cfg_mtime = cur_mtime
+                try:
+                    cfg, ts_self = load_fleet_config(include_tailscale=True)
+                    transport = FleetTransport(cfg, ts_self)
+                    _log("Reloaded updated fleet.json configuration.")
+                except Exception as exc:
+                    _log(f"Failed reloading fleet.json: {exc}")
+
+            root, raw_root = _resolve_mount_root(base_dir)
+            wall_now = time.time()
+            mono_now = time.monotonic()
+            wall_jump = (wall_now - last_wall) - (mono_now - last_mono)
+            last_wall = wall_now
+            last_mono = mono_now
+
+            woke_from_sleep = wake_signaled["flag"] or (wall_jump > 15.0)
+            wake_signaled["flag"] = False
+            if woke_from_sleep:
+                _log("Detected macOS wake from sleep; waiting 3s for network before verifying mounts.")
+                if stop_event.wait(3.0):
+                    break
+
+            try:
+                tick = reconcile_mounts_once(
+                    cfg,
+                    transport,
+                    root,
+                    raw_root,
+                    machine_states,
+                    force_health_check=(first_tick or woke_from_sleep),
+                    from_login_app=from_login_app,
+                    log_fn=_log,
+                )
+            except Exception as exc:
+                _log(f"Watcher tick error: {exc}")
+                tick = {"ok": False, "needs_fast_recheck": False}
+
+            first_tick = False
+            if once:
+                return 0
+
+            sleep_sec = (
+                min(1.5, max(0.5, float(interval_sec)))
+                if tick.get("needs_fast_recheck")
+                else max(1.0, float(interval_sec))
+            )
+            wake_event.clear()
+            wake_event.wait(timeout=sleep_sec)
+
+        _log("On-demand mount watcher stopped cleanly.")
+        return 0
+    finally:
+        if not once:
+            try:
+                if pid_path.is_file() and pid_path.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                    pid_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if locked and fcntl is not None:
             try:
                 fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
             except OSError:
@@ -2998,6 +3812,8 @@ def install_macos_launch_agent(
 
 
 _SWIFT_LOGIN_MOUNT_SOURCE = r'''
+import AppKit
+import Darwin
 import Foundation
 
 struct LoginMountConfig: Decodable {
@@ -3012,6 +3828,9 @@ let home = NSHomeDirectory()
 let cfgURL = URL(fileURLWithPath: home).appendingPathComponent(".config/remote-fleet/login-mount.json")
 let logDir = URL(fileURLWithPath: home).appendingPathComponent(".cache/remote-fleet")
 let logURL = logDir.appendingPathComponent("login-mount.log")
+let stderrURL = logDir.appendingPathComponent("watcher-stderr.log")
+let appLockURL = logDir.appendingPathComponent("watcher-app.lock")
+let appPidURL = logDir.appendingPathComponent("watcher-app.pid")
 
 func logLine(_ msg: String) {
     try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
@@ -3033,12 +3852,6 @@ func logLine(_ msg: String) {
     }
 }
 
-guard let rawCfg = try? Data(contentsOf: cfgURL),
-      let cfg = try? JSONDecoder().decode(LoginMountConfig.self, from: rawCfg) else {
-    logLine("Missing or unreadable config at \(cfgURL.path); exiting.")
-    exit(0)
-}
-
 func externalVolumeRoot(_ path: String) -> String? {
     let comps = (path as NSString).pathComponents
     if comps.count >= 3 && comps[0] == "/" && comps[1] == "Volumes" {
@@ -3057,88 +3870,258 @@ func isVolumeMounted(_ volRoot: String) -> Bool {
     return false
 }
 
-let volRoot = externalVolumeRoot(cfg.resolved_dir) ?? externalVolumeRoot(cfg.mount_dir)
-if let vr = volRoot {
-    var ready = false
-    for _ in 0..<23 {
-        if isVolumeMounted(vr) {
-            ready = true
-            break
+func acquireSingleInstanceLock() -> FileHandle? {
+    try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+    if !FileManager.default.fileExists(atPath: appLockURL.path) {
+        FileManager.default.createFile(atPath: appLockURL.path, contents: nil, attributes: nil)
+    }
+    guard let fh = FileHandle(forUpdatingAtPath: appLockURL.path) else {
+        return nil
+    }
+    if flock(fh.fileDescriptor, LOCK_EX | LOCK_NB) != 0 {
+        fh.closeFile()
+        return nil
+    }
+    let pidStr = "\(ProcessInfo.processInfo.processIdentifier)\n"
+    try? pidStr.write(to: appPidURL, atomically: true, encoding: .utf8)
+    return fh
+}
+
+final class WatcherHost: NSObject, NSApplicationDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var child: Process?
+    private var stopping = false
+    private let cfg: LoginMountConfig
+    private var lockHandle: FileHandle?
+    private var sigTermSource: DispatchSourceSignal?
+    private var sigIntSource: DispatchSourceSignal?
+
+    init(cfg: LoginMountConfig, lockHandle: FileHandle) {
+        self.cfg = cfg
+        self.lockHandle = lockHandle
+        super.init()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        signal(SIGTERM, SIG_IGN)
+        signal(SIGINT, SIG_IGN)
+
+        let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        termSrc.setEventHandler { [weak self] in
+            logLine("Received SIGTERM; shutting down on-demand mount watcher.")
+            self?.stopAndExit()
         }
-        Thread.sleep(forTimeInterval: 2.0)
-    }
-    if !ready {
-        logLine("External volume \(vr) did not mount within 45s; exiting.")
-        exit(0)
-    }
-}
+        termSrc.resume()
+        self.sigTermSource = termSrc
 
-if volRoot != nil || FileManager.default.fileExists(atPath: cfg.resolved_dir) {
-    let probePath = FileManager.default.fileExists(atPath: cfg.resolved_dir)
-        ? cfg.resolved_dir
-        : (volRoot ?? cfg.resolved_dir)
-    do {
-        _ = try FileManager.default.contentsOfDirectory(atPath: probePath)
-    } catch {
-        logLine("Cannot access \(probePath) (macOS Privacy/Removable Volumes): \(error.localizedDescription)")
-        exit(1)
-    }
-}
+        let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+        intSrc.setEventHandler { [weak self] in
+            logLine("Received SIGINT; shutting down on-demand mount watcher.")
+            self?.stopAndExit()
+        }
+        intSrc.resume()
+        self.sigIntSource = intSrc
 
-func runMountOnce() -> (Int32, String) {
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: cfg.python_exe)
-    proc.arguments = ["-m", "remote_fleet", "mount-all", "--dir", cfg.mount_dir, "--from-login-app"]
-    var env = ProcessInfo.processInfo.environment
-    env["PYTHONPATH"] = cfg.pythonpath
-    env["PATH"] = cfg.path_env
-    env["PYTHONUNBUFFERED"] = "1"
-    proc.environment = env
-    proc.standardInput = FileHandle.nullDevice
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        wsCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            logLine("macOS woke from sleep; signaling watcher to verify mounts.")
+            self?.signalChildWake()
+        }
+        wsCenter.addObserver(
+            forName: NSWorkspace.willPowerOffNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            logLine("macOS logging out / shutting down; stopping watcher.")
+            self?.stopChildOnly()
+        }
 
-    let pipe = Pipe()
-    proc.standardOutput = pipe
-    proc.standardError = pipe
-
-    do {
-        try proc.run()
-    } catch {
-        return (1, "Failed to launch python: \(error.localizedDescription)")
-    }
-
-    let killer = DispatchWorkItem {
-        if proc.isRunning {
-            proc.terminate()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.runSupervisorLoop()
         }
     }
-    DispatchQueue.global().asyncAfter(deadline: .now() + 180.0, execute: killer)
 
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    proc.waitUntilExit()
-    killer.cancel()
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        stopChildOnly()
+        cleanupLock()
+        return .terminateNow
+    }
 
-    let text = String(data: data, encoding: .utf8) ?? ""
-    return (proc.terminationStatus, text)
-}
+    private func isStopping() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopping
+    }
 
-logLine("Starting login auto-mount for \(cfg.mount_dir) (resolved: \(cfg.resolved_dir))")
-let (rc1, out1) = runMountOnce()
-if !out1.isEmpty {
-    logLine("Pass 1 (rc=\(rc1)):\n\(out1.trimmingCharacters(in: .whitespacesAndNewlines))")
-}
+    private func signalChildWake() {
+        lock.lock()
+        let pid = child?.isRunning == true ? child!.processIdentifier : 0
+        lock.unlock()
+        if pid > 0 {
+            kill(pid, SIGUSR1)
+        }
+    }
 
-let lower1 = out1.lowercased()
-if lower1.contains("unreachable") && !lower1.contains("operation not permitted") && !lower1.contains("permission denied") {
-    logLine("One or more machines unreachable during early login; waiting 10s for 1 final retry...")
-    Thread.sleep(forTimeInterval: 10.0)
-    let (rc2, out2) = runMountOnce()
-    if !out2.isEmpty {
-        logLine("Pass 2 (rc=\(rc2)):\n\(out2.trimmingCharacters(in: .whitespacesAndNewlines))")
+    private func stopChildOnly() {
+        lock.lock()
+        stopping = true
+        let proc = child
+        lock.unlock()
+        if let p = proc, p.isRunning {
+            p.terminate()
+            let deadline = Date().addingTimeInterval(2.5)
+            while p.isRunning && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            if p.isRunning {
+                kill(p.processIdentifier, SIGKILL)
+            }
+        }
+    }
+
+    private func cleanupLock() {
+        lock.lock()
+        let fh = lockHandle
+        lockHandle = nil
+        lock.unlock()
+        try? FileManager.default.removeItem(at: appPidURL)
+        if let h = fh {
+            flock(h.fileDescriptor, LOCK_UN)
+            h.closeFile()
+        }
+    }
+
+    private func stopAndExit() {
+        stopChildOnly()
+        cleanupLock()
+        DispatchQueue.main.async {
+            NSApplication.shared.terminate(nil)
+        }
+    }
+
+    private func waitForExternalVolumeIfNeeded() {
+        guard let vr = externalVolumeRoot(cfg.resolved_dir) ?? externalVolumeRoot(cfg.mount_dir) else {
+            return
+        }
+        for _ in 0..<45 {
+            if isStopping() { return }
+            if isVolumeMounted(vr) {
+                return
+            }
+            Thread.sleep(forTimeInterval: 2.0)
+        }
+        logLine("External volume \(vr) not mounted after 90s; watcher will keep waiting.")
+    }
+
+    private func runSupervisorLoop() {
+        waitForExternalVolumeIfNeeded()
+        if isStopping() { return }
+
+        // Touch the target folder once inside this signed .app bundle context so macOS prompts once for
+        // Removable Volumes approval and inherits TCC permission into the child Python watcher.
+        let volRoot = externalVolumeRoot(cfg.resolved_dir) ?? externalVolumeRoot(cfg.mount_dir)
+        if volRoot != nil || FileManager.default.fileExists(atPath: cfg.resolved_dir) {
+            let probePath = FileManager.default.fileExists(atPath: cfg.resolved_dir)
+                ? cfg.resolved_dir
+                : (volRoot ?? cfg.resolved_dir)
+            if FileManager.default.fileExists(atPath: probePath) {
+                do {
+                    _ = try FileManager.default.contentsOfDirectory(atPath: probePath)
+                } catch {
+                    logLine("Cannot access \(probePath) (macOS Privacy/Removable Volumes): \(error.localizedDescription)")
+                }
+            }
+        }
+
+        logLine("Starting on-demand mount watcher for \(cfg.mount_dir) (resolved: \(cfg.resolved_dir))")
+        var backoff: TimeInterval = 3.0
+
+        while !isStopping() {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: cfg.python_exe)
+            proc.arguments = ["-m", "remote_fleet", "watch-mounts", "--dir", cfg.mount_dir, "--from-login-app"]
+            var env = ProcessInfo.processInfo.environment
+            env["PYTHONPATH"] = cfg.pythonpath
+            env["PATH"] = cfg.path_env
+            env["PYTHONUNBUFFERED"] = "1"
+            proc.environment = env
+            proc.standardInput = FileHandle.nullDevice
+            proc.standardOutput = FileHandle.nullDevice
+
+            FileManager.default.createFile(atPath: stderrURL.path, contents: nil, attributes: nil)
+            let errHandle = try? FileHandle(forWritingTo: stderrURL)
+            proc.standardError = errHandle ?? FileHandle.nullDevice
+
+            let startedAt = Date()
+            lock.lock()
+            if stopping {
+                lock.unlock()
+                errHandle?.closeFile()
+                break
+            }
+            child = proc
+            lock.unlock()
+
+            do {
+                try proc.run()
+            } catch {
+                errHandle?.closeFile()
+                logLine("Failed to launch python watcher: \(error.localizedDescription)")
+                Thread.sleep(forTimeInterval: min(30.0, backoff))
+                backoff = min(30.0, backoff * 2.0)
+                continue
+            }
+
+            proc.waitUntilExit()
+            errHandle?.closeFile()
+            let rc = proc.terminationStatus
+            let runtime = Date().timeIntervalSince(startedAt)
+
+            lock.lock()
+            if child === proc {
+                child = nil
+            }
+            let shouldStop = stopping
+            lock.unlock()
+
+            if shouldStop {
+                break
+            }
+            if rc == 0 {
+                logLine("Watcher exited cleanly (rc=0); stopping host app.")
+                stopAndExit()
+                return
+            }
+            logLine("Watcher exited unexpectedly (rc=\(rc) after \(Int(runtime))s); restarting in \(Int(backoff))s.")
+            if runtime > 60.0 {
+                backoff = 3.0
+            }
+            Thread.sleep(forTimeInterval: backoff)
+            backoff = min(30.0, backoff * 2.0)
+        }
     }
 }
 
-logLine("Login auto-mount finished.")
-exit(0)
+guard let rawCfg = try? Data(contentsOf: cfgURL),
+      let cfg = try? JSONDecoder().decode(LoginMountConfig.self, from: rawCfg) else {
+    logLine("Missing or unreadable config at \(cfgURL.path); exiting.")
+    exit(0)
+}
+
+guard let lockHandle = acquireSingleInstanceLock() else {
+    logLine("Another Remote Fleet Mount watcher instance is already running; exiting.")
+    exit(0)
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let host = WatcherHost(cfg: cfg, lockHandle: lockHandle)
+app.delegate = host
+app.run()
 '''
 
 
@@ -3191,10 +4174,13 @@ def _install_login_app_fallback_agent(home: Path, app_path: Path) -> Path:
 
 
 def uninstall_macos_login_item_app(home_dir: Optional[Path] = None) -> bool:
-    """Remove `~/Applications/Remote Fleet Mount.app`, its macOS Login Item entry, fallback plist, and config."""
+    """Remove `~/Applications/Remote Fleet Mount.app`, stop its watcher, and delete its Login Item/config."""
     home = (home_dir or Path.home()).expanduser().resolve()
     live_darwin = home_dir is None and platform.system().lower() == "darwin"
     removed = False
+
+    if stop_mount_watcher(home_dir=home):
+        removed = True
 
     if live_darwin and shutil.which("osascript"):
         script = (
@@ -3236,7 +4222,8 @@ def install_macos_login_item_app(
     base_dir: Optional[Path] = None,
     register_login_item: bool = True,
 ) -> Dict[str, Any]:
-    """Build & ad-hoc sign `~/Applications/Remote Fleet Mount.app` and register it to run ONCE at login/reboot.
+    """Build & ad-hoc sign `~/Applications/Remote Fleet Mount.app` and register it to launch at login/reboot
+    as the lightweight on-demand mount lifecycle watcher.
 
     Why a native compiled `.app` bundle instead of bare `launchd` `python3`:
     - macOS TCC denies `/Volumes/<ExternalSSD>` access (`Operation not permitted`) to bare `launchd` Python scripts
@@ -3246,7 +4233,8 @@ def install_macos_login_item_app(
       Volumes permission and remembers that approval across every reboot, log-out/log-in, and `git pull` (because we
       keep dynamic paths in `~/.config/remote-fleet/login-mount.json` and NEVER recompile/re-sign unless `version.txt`
       changes).
-    - Runs strictly ONCE at login/reboot with ZERO background polling timer.
+    - Hosts `python3 -m remote_fleet watch-mounts` (pure TCP port-22 probes only — zero SSH/PowerShell/HDD wakeups
+      while idle) so offline PCs auto-detach in seconds and auto-reconnect immediately when powered back on.
     """
     home = (home_dir or Path.home()).expanduser().resolve()
     py_exe = python_executable or sys.executable or "/usr/bin/python3"
@@ -3302,6 +4290,9 @@ def install_macos_login_item_app(
                 "error": "swiftc not found (install Apple Command Line Tools: xcode-select --install)",
             }
 
+        # Stop any older running watcher instance before overwriting the signed executable
+        stop_mount_watcher(home_dir=home)
+
         macos_dir.mkdir(parents=True, exist_ok=True)
         resources_dir.mkdir(parents=True, exist_ok=True)
 
@@ -3345,16 +4336,16 @@ def install_macos_login_item_app(
             "CFBundleExecutable": LOGIN_APP_EXECUTABLE,
             "CFBundlePackageType": "APPL",
             "CFBundleVersion": LOGIN_APP_VERSION,
-            "CFBundleShortVersionString": "1.0",
+            "CFBundleShortVersionString": "2.0",
             "LSUIElement": True,
             "LSBackgroundOnly": False,
             "NSRemovableVolumesUsageDescription": (
                 "Remote Fleet Mount accesses external volumes (such as ~/RemoteComputers on an external SSD) "
-                "to mount your PC and Spark drives automatically when you log in."
+                "to automatically connect and disconnect your PC and Spark drives on demand."
             ),
             "NSLocalNetworkUsageDescription": (
-                "Remote Fleet Mount connects to your PC and DGX Sparks over your local network "
-                "to mount their drives automatically when you log in."
+                "Remote Fleet Mount checks when your PC and DGX Sparks come online or go offline over your local "
+                "network to automatically connect and disconnect their drives on demand."
             ),
         }
         info_plist.write_bytes(plistlib.dumps(plist_payload))

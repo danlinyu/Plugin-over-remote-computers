@@ -16,6 +16,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
@@ -922,6 +923,192 @@ class FleetTransport:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {
                 m.id: pool.submit(self.resolve_endpoint, m, force_refresh)
+                for m in machines
+            }
+            return {mid: fut.result() for mid, fut in futures.items()}
+
+    def _bounded_tcp_probe(
+        self, host: str, port: int, timeout_s: float, hard_cap_s: float
+    ) -> Tuple[bool, Optional[float], str]:
+        """Run `_tcp_probe` inside a daemon thread with a hard wall cap so macOS Bonjour `.local`
+        `getaddrinfo` stalls on powered-off hosts never block past `hard_cap_s`."""
+        outcome: Dict[str, Tuple[bool, Optional[float], str]] = {}
+
+        def _worker() -> None:
+            outcome["res"] = self._tcp_probe(host, port, timeout_s)
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        t.join(timeout=max(0.2, hard_cap_s))
+        if "res" not in outcome:
+            return False, None, f"timed out after {hard_cap_s:.1f}s"
+        return outcome["res"]
+
+    def fast_probe_endpoint(
+        self,
+        machine: MachineConfig,
+        lan_timeout: float = 0.8,
+        ts_timeout: float = 1.2,
+    ) -> EndpointStatus:
+        """Pure TCP port-22 reachability probe bounded to ~1-2s even when a machine is completely powered off.
+
+        Probes primary LAN first (1 packet, ~1-5ms when online); only on primary failure probes remaining
+        candidates (DHCP mDNS aliases + Tailscale) in parallel with a hard deadline. Never runs SSH/SFTP.
+        """
+        if is_self_machine(machine, self.tailscale_self):
+            return EndpointStatus(
+                machine_id=machine.id,
+                transport="local",
+                host="localhost",
+                port=machine.port,
+                reachable=True,
+                latency_ms=0.0,
+            )
+
+        if os.environ.get("REMOTE_FLEET_SKIP_TCP_PROBE") == "1":
+            chosen_host = (
+                (machine.lan_host or machine.tailscale_host)
+                if self.config.prefer_lan
+                else (machine.tailscale_host or machine.lan_host)
+            )
+            transport_kind = (
+                "lan"
+                if (chosen_host == machine.lan_host and machine.lan_host)
+                else "tailscale"
+            )
+            return EndpointStatus(
+                machine_id=machine.id,
+                transport=transport_kind,
+                host=chosen_host or machine.id,
+                port=machine.port,
+                reachable=True,
+                latency_ms=0.5,
+            )
+
+        extra_lan_names: List[str] = []
+        if machine.lan_host and re.match(r"^\d+\.\d+\.\d+\.\d+$", machine.lan_host):
+            if machine.id == "pc" or "danlin-hud" in machine.name.lower():
+                extra_lan_names = ["danlin-hud", "danlin-hud.local"]
+
+        raw_candidates: List[Tuple[str, str, float]] = []
+        if self.config.prefer_lan:
+            if machine.lan_host:
+                raw_candidates.append(("lan", machine.lan_host, lan_timeout))
+            for alt_lan in extra_lan_names:
+                raw_candidates.append(("lan", alt_lan, lan_timeout))
+            if machine.tailscale_host and machine.tailscale_host != machine.lan_host:
+                raw_candidates.append(("tailscale", machine.tailscale_host, ts_timeout))
+        else:
+            if machine.tailscale_host:
+                raw_candidates.append(("tailscale", machine.tailscale_host, ts_timeout))
+            if machine.lan_host and machine.lan_host != machine.tailscale_host:
+                raw_candidates.append(("lan", machine.lan_host, lan_timeout))
+            for alt_lan in extra_lan_names:
+                raw_candidates.append(("lan", alt_lan, lan_timeout))
+
+        candidates: List[Tuple[str, str, float]] = []
+        errors: List[str] = []
+        local_ts_checked = False
+        local_ts_running = False
+        for tname, host, to_s in raw_candidates:
+            if is_tailscale_only_host(host):
+                if not local_ts_checked:
+                    local_ts_running = (self.tailscale_self is not None) or is_local_tailscale_running()
+                    local_ts_checked = True
+                if not local_ts_running:
+                    errors.append(f"{tname}({host}): skipped (Tailscale not running)")
+                    continue
+            candidates.append((tname, host, to_s))
+
+        if not candidates:
+            fallback_host = machine.lan_host or machine.tailscale_host or machine.id
+            return EndpointStatus(
+                machine_id=machine.id,
+                transport="unreachable",
+                host=fallback_host,
+                port=machine.port,
+                reachable=False,
+                error="; ".join(errors) if errors else "No LAN or Tailscale host configured",
+            )
+
+        now = time.time()
+        # 1. Fast path: probe primary candidate first (~1-5ms when machine is online on LAN!)
+        p_tname, p_host, p_timeout = candidates[0]
+        p_cap = p_timeout + (0.4 if p_host.lower().endswith(".local") else 0.25)
+        ok, latency_ms, err = self._bounded_tcp_probe(p_host, machine.port, p_timeout, p_cap)
+        if ok:
+            ep = EndpointStatus(
+                machine_id=machine.id,
+                transport=p_tname,
+                host=p_host,
+                port=machine.port,
+                reachable=True,
+                latency_ms=latency_ms,
+            )
+            self._endpoint_cache[machine.id] = (now, ep)
+            return ep
+        errors.append(f"{p_tname}({p_host}:{machine.port}): {err}")
+
+        # 2. Fallback path: probe all remaining candidates concurrently with a single bounded deadline
+        remaining = candidates[1:]
+        if remaining:
+            results: Dict[int, Tuple[bool, Optional[float], str]] = {}
+            threads: List[threading.Thread] = []
+
+            def _run_one(idx: int, h: str, to_s: float) -> None:
+                results[idx] = self._tcp_probe(h, machine.port, to_s)
+
+            for idx, (_tn, h, to_s) in enumerate(remaining):
+                th = threading.Thread(target=_run_one, args=(idx, h, to_s), daemon=True)
+                th.start()
+                threads.append(th)
+
+            deadline = time.monotonic() + max(lan_timeout, ts_timeout) + 0.35
+            for th in threads:
+                rem_t = deadline - time.monotonic()
+                if rem_t > 0:
+                    th.join(timeout=rem_t)
+
+            # Pick the highest-priority (lowest index) reachable fallback candidate
+            for idx, (tn, h, _to_s) in enumerate(remaining):
+                res = results.get(idx)
+                if res and res[0]:
+                    ep = EndpointStatus(
+                        machine_id=machine.id,
+                        transport=tn,
+                        host=h,
+                        port=machine.port,
+                        reachable=True,
+                        latency_ms=res[1],
+                    )
+                    self._endpoint_cache[machine.id] = (now, ep)
+                    return ep
+                err_txt = res[2] if res else "timed out"
+                errors.append(f"{tn}({h}:{machine.port}): {err_txt}")
+
+        fallback_host = machine.lan_host or machine.tailscale_host or machine.id
+        return EndpointStatus(
+            machine_id=machine.id,
+            transport="unreachable",
+            host=fallback_host,
+            port=machine.port,
+            reachable=False,
+            error="; ".join(errors) if errors else "Unreachable",
+        )
+
+    def fast_probe_all_endpoints(
+        self,
+        machines: List[MachineConfig],
+        lan_timeout: float = 0.8,
+        ts_timeout: float = 1.2,
+    ) -> Dict[str, EndpointStatus]:
+        """Probe all fleet machines concurrently with bounded pure-TCP timeouts."""
+        if not machines:
+            return {}
+        workers = min(8, len(machines))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                m.id: pool.submit(self.fast_probe_endpoint, m, lan_timeout, ts_timeout)
                 for m in machines
             }
             return {mid: fut.result() for mid, fut in futures.items()}

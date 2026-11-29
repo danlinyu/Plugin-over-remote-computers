@@ -487,15 +487,19 @@ def unmount_sshfs(local_dir: Path) -> Dict[str, Any]:
             if not exe:
                 continue
             try:
-                subprocess.run([exe, *candidate_cmd[1:]], capture_output=True, text=True, timeout=8, check=False)
+                proc = subprocess.run(
+                    [exe, *candidate_cmd[1:]], capture_output=True, text=True, timeout=8, check=False
+                )
             except (subprocess.TimeoutExpired, OSError):
                 continue
             for _ in range(8):
                 if not is_mounted(resolved):
                     return {"ok": True, "unmounted": True, "local_path": str(resolved)}
                 time.sleep(0.08)
-            dislodged_layer = True
-            break
+            if proc.returncode == 0:
+                # Peeled one layer of a stacked mount; loop to peel the next layer
+                dislodged_layer = True
+                break
         if not dislodged_layer:
             break
 
