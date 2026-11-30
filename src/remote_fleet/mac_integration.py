@@ -396,7 +396,11 @@ def _select_verified_rclone_sftp_flags(
                 continue
             if proc.returncode == 0:
                 return cand_path, flags, ""
-            err_msg = (proc.stderr.strip() or proc.stdout.strip())
+            raw_err = proc.stderr if proc.stderr else proc.stdout
+            if isinstance(raw_err, bytes):
+                err_msg = raw_err.decode("utf-8", errors="replace").strip()
+            else:
+                err_msg = str(raw_err or "").strip()
             errors.append(f"{label}({cand_path or '.'}): {err_msg}")
             if "no user exists for uid" in err_msg.lower():
                 abort_all = True
@@ -1826,6 +1830,18 @@ def _parse_sftp_windows_batch_output(stdout: str, default_user: str = "") -> Tup
     return remote_home, discovered_letters
 
 
+def _is_private_or_mdns_host(host: str) -> bool:
+    """Return True if `host` is a private RFC1918/Tailscale IP, `.local` mDNS host, or single-label LAN hostname."""
+    h = (host or "").strip().lower()
+    if not h:
+        return False
+    if h.endswith(".local") or "." not in h:
+        return True
+    if re.match(r"^(10\.|192\.168\.|100\.|127\.|172\.(1[6-9]|2\d|3[01])\.)", h):
+        return True
+    return False
+
+
 def _discover_windows_via_pure_sftp(
     machine: MachineConfig,
     host: str,
@@ -1838,24 +1854,30 @@ def _discover_windows_via_pure_sftp(
     """
     sftp_bin = shutil.which("sftp") or ("/usr/bin/sftp" if os.path.exists("/usr/bin/sftp") else None)
     if sftp_bin:
+        strict_opt = "no" if _is_private_or_mdns_host(host) else "accept-new"
         cmd = [
             sftp_bin,
+            "-F",
+            "/dev/null",
+            "-4",
             "-o",
             "BatchMode=yes",
             "-o",
-            "ConnectTimeout=5",
+            "ConnectTimeout=4",
             "-o",
-            "StrictHostKeyChecking=accept-new",
+            f"StrictHostKeyChecking={strict_opt}",
             "-o",
             "ControlMaster=no",
             "-o",
             "ControlPath=none",
         ]
+        if strict_opt == "no":
+            cmd.extend(["-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR"])
         if machine.port and machine.port != 22:
             cmd.extend(["-P", str(machine.port)])
         key_path = _detect_default_ssh_key(machine)
         if key_path:
-            cmd.extend(["-i", key_path])
+            cmd.extend(["-o", "IdentitiesOnly=yes", "-i", key_path])
         target = f"{machine.user}@{host}" if machine.user else host
         cmd.extend(["-b", "-", target])
 
@@ -1865,29 +1887,81 @@ def _discover_windows_via_pure_sftp(
             batch_lines.append("@pwd")
         batch_input = "\n".join(batch_lines) + "\n"
 
+        sftp_stdout = ""
         try:
             proc = subprocess.run(
                 cmd,
                 input=batch_input,
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=8,
                 check=False,
             )
-            if proc.stdout:
-                remote_home, letters = _parse_sftp_windows_batch_output(proc.stdout, default_user=machine.user)
-                if letters:
-                    return {
-                        "ok": True,
-                        "os": "windows",
-                        "home": remote_home,
-                        "drives": [f"{ch}:/" for ch in letters],
-                        "sftp_discovery": True,
-                    }
-        except (subprocess.TimeoutExpired, OSError):
-            pass
+            sftp_stdout = proc.stdout or ""
+        except subprocess.TimeoutExpired as exc:
+            # Even if a late mapped network share (e.g. `Y:`) hung inside Windows `sftp-server.exe`,
+            # local drives `C:`..`L:` already printed in the first ~0.2s — recover partial stdout!
+            if isinstance(exc.stdout, bytes):
+                sftp_stdout = exc.stdout.decode("utf-8", errors="replace")
+            elif isinstance(exc.stdout, str):
+                sftp_stdout = exc.stdout
+        except OSError:
+            sftp_stdout = ""
+
+        if sftp_stdout:
+            remote_home, letters = _parse_sftp_windows_batch_output(sftp_stdout, default_user=machine.user)
+            if letters:
+                return {
+                    "ok": True,
+                    "os": "windows",
+                    "home": remote_home,
+                    "drives": [f"{ch}:/" for ch in letters],
+                    "sftp_discovery": True,
+                }
 
     return _fallback_windows_ping_via_sftp(machine, host, container_dir)
+
+
+def _scan_windows_drives_via_rclone(
+    rclone_bin: str,
+    sftp_flags: List[str],
+    letters_to_check: str = "DEFGHIJKLMNOPQRSTUVWXYZ",
+) -> List[str]:
+    """Probe Windows drive letters `D:`..`Z:` concurrently using already-verified `rclone` SFTP flags.
+
+    Isolates each drive with its own 4s timeout so a stalled mapped network drive never blocks local drives,
+    and works 100% via rclone's native Go SSH client even when `/usr/bin/sftp` is blocked or absent.
+    """
+    found: List[str] = []
+
+    def _probe_letter(ch: str) -> Optional[str]:
+        cmd = [
+            rclone_bin,
+            "lsf",
+            f":sftp:/{ch}:/",
+            *sftp_flags,
+            "--max-depth",
+            "1",
+            "--contimeout",
+            "3s",
+            "--timeout",
+            "3s",
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=4, check=False)
+            if proc.returncode == 0:
+                return ch
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        return None
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = {ch: pool.submit(_probe_letter, ch) for ch in letters_to_check}
+        for ch in letters_to_check:
+            res = futures[ch].result()
+            if res:
+                found.append(res)
+    return found
 
 
 def _fallback_windows_ping_via_sftp(
@@ -1895,9 +1969,9 @@ def _fallback_windows_ping_via_sftp(
     host: str,
     container_dir: Path,
 ) -> Optional[Dict[str, Any]]:
-    """Pure-SFTP fallback via `rclone lsf` (`--sftp-shell-type none`) when `/usr/bin/sftp` batch probe is unavailable:
-    verifies SFTP on `C:/` and recovers drive letters from `mounts.json` (`known_drives` + active entries)
-    and existing `<container>/<Drive>` folders."""
+    """Pure-SFTP fallback via `rclone lsf` (`--sftp-shell-type none`) when `/usr/bin/sftp` batch probe fails:
+    verifies SFTP on `C:/`, recovers cached drives from `mounts.json`, and if only `C:` is known, actively
+    scans `D:`..`Z:` in parallel via `rclone` so all drives (`C:`..`L:`) are always discovered!"""
     rclone_bin = find_rclone_binary()
     if not rclone_bin:
         return None
@@ -1935,12 +2009,21 @@ def _fallback_windows_ping_via_sftp(
         except OSError:
             pass
 
+    did_live_rclone_scan = False
+    if len(known_letters) <= 1:
+        scanned = _scan_windows_drives_via_rclone(rclone_bin, sftp_flags)
+        for ch in scanned:
+            if ch not in known_letters:
+                known_letters.append(ch)
+        did_live_rclone_scan = True
+
     return {
         "ok": True,
         "os": "windows",
         "home": default_home,
         "drives": [f"{ch}:/" for ch in known_letters],
-        "sftp_fallback": True,
+        "sftp_fallback": not did_live_rclone_scan,
+        "rclone_drive_scan": did_live_rclone_scan,
     }
 
 
@@ -2064,25 +2147,31 @@ def _build_direct_windows_ssh_cmd(machine: MachineConfig, host: str) -> Optional
     ssh_bin = shutil.which("ssh") or ("/usr/bin/ssh" if os.path.exists("/usr/bin/ssh") else None)
     if not ssh_bin:
         return None
+    strict_opt = "no" if _is_private_or_mdns_host(host) else "accept-new"
     cmd = [
         ssh_bin,
+        "-F",
+        "/dev/null",
+        "-4",
         "-o",
         "BatchMode=yes",
         "-o",
-        "ConnectTimeout=5",
+        "ConnectTimeout=4",
         "-o",
-        "StrictHostKeyChecking=accept-new",
+        f"StrictHostKeyChecking={strict_opt}",
         "-o",
         "ControlMaster=no",
         "-o",
         "ControlPath=none",
         "-T",
     ]
+    if strict_opt == "no":
+        cmd.extend(["-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR"])
     if machine.port and machine.port != 22:
         cmd.extend(["-p", str(machine.port)])
     key_path = _detect_default_ssh_key(machine)
     if key_path:
-        cmd.extend(["-i", key_path])
+        cmd.extend(["-o", "IdentitiesOnly=yes", "-i", key_path])
     target = f"{machine.user}@{host}" if machine.user else host
     cmd.append(target)
     return cmd
@@ -2096,69 +2185,90 @@ def _build_wsl_sftp_server_command(distro: str, sftp_server_path: str) -> str:
     """
     clean_distro = distro.strip()
     clean_bin = sftp_server_path.strip()
-    if not clean_distro or not clean_bin or any(ch in clean_distro for ch in "\r\n;&|`$"):
+    if not clean_bin or any(ch in clean_distro for ch in "\r\n;&|`$"):
         return ""
+    if not clean_distro or clean_distro.lower() == "default":
+        return f"C:\\Windows\\System32\\wsl.exe -e {clean_bin}"
     d_arg = f'"{clean_distro}"' if any(c.isspace() for c in clean_distro) else clean_distro
     return f"C:\\Windows\\System32\\wsl.exe -d {d_arg} -e {clean_bin}"
 
 
 def _probe_wsl_distro_sftp_server(machine: MachineConfig, host: str, distro: str) -> Dict[str, Any]:
     """Check which Linux `sftp-server` binary is installed inside WSL distro `distro` (zero PowerShell)."""
-    ssh_base = _build_direct_windows_ssh_cmd(machine, host)
-    if not ssh_base:
-        return {"ok": False, "sftp_server": "", "sftp_server_command": "", "error": "ssh CLI not found"}
     clean_distro = distro.strip()
     if not clean_distro or any(ch in clean_distro for ch in "\r\n;&|`$"):
         return {"ok": False, "sftp_server": "", "sftp_server_command": "", "error": f"Invalid WSL distro name: {distro!r}"}
 
-    d_arg = f'"{clean_distro}"' if any(c.isspace() for c in clean_distro) else clean_distro
-    probe_cmd = f"C:\\Windows\\System32\\wsl.exe -d {d_arg} -e ls -1 " + " ".join(_WSL_SFTP_SERVER_CANDIDATES)
+    ssh_base = _build_direct_windows_ssh_cmd(machine, host)
     proc: Optional[subprocess.CompletedProcess[bytes]] = None
     last_exc: Optional[Exception] = None
-    for _attempt in range(2):
+    if ssh_base and clean_distro.lower() != "default":
+        d_arg = f'"{clean_distro}"' if any(c.isspace() for c in clean_distro) else clean_distro
+        probe_cmd = f"C:\\Windows\\System32\\wsl.exe -d {d_arg} -e ls -1 " + " ".join(_WSL_SFTP_SERVER_CANDIDATES)
         try:
             proc = subprocess.run(
                 [*ssh_base, probe_cmd],
                 capture_output=True,
-                timeout=25,
+                timeout=12,
                 check=False,
             )
-            last_exc = None
-            break
-        except subprocess.TimeoutExpired as exc:
+        except (subprocess.TimeoutExpired, OSError) as exc:
             last_exc = exc
-            time.sleep(1.5)
-        except OSError as exc:
-            last_exc = exc
-            break
+
+    if proc is not None:
+        out_text = _decode_windows_cli_bytes(proc.stdout)
+        err_text = _decode_windows_cli_bytes(proc.stderr)
+        cand_set = set(_WSL_SFTP_SERVER_CANDIDATES)
+        for raw_line in out_text.splitlines():
+            cand = raw_line.strip()
+            if cand in cand_set:
+                return {
+                    "ok": True,
+                    "sftp_server": cand,
+                    "sftp_server_command": _build_wsl_sftp_server_command(clean_distro, cand),
+                    "error": "",
+                }
+        err_low = (out_text + "\n" + err_text).lower()
+        if "there is no distribution" in err_low or "wsl_e_distro_not_found" in err_low:
+            return {
+                "ok": False,
+                "sftp_server": "",
+                "sftp_server_command": "",
+                "error": f"WSL distro '{clean_distro}' was not found on {host}.",
+            }
+
+    # Pure-rclone fallback if `/usr/bin/ssh` connection itself failed (`proc is None` / `rc == 255`) or `distro == 'default'`:
+    # verify WSL's Linux `sftp-server` directly via rclone's built-in Go SSH client (`--sftp-server-command`).
+    if proc is None or proc.returncode == 255 or clean_distro.lower() == "default":
+        rclone_bin = find_rclone_binary()
+        if rclone_bin:
+            for cand_bin in ("/usr/lib/openssh/sftp-server", "/usr/libexec/openssh/sftp-server"):
+                cand_cmd = _build_wsl_sftp_server_command(clean_distro, cand_bin)
+                if not cand_cmd:
+                    continue
+                _, v_flags, _ = _select_verified_rclone_sftp_flags(
+                    rclone_bin,
+                    machine,
+                    host,
+                    "/",
+                    allow_empty_fallback=False,
+                    sftp_server_command=cand_cmd,
+                    treat_as_posix=True,
+                )
+                if v_flags is not None:
+                    return {
+                        "ok": True,
+                        "sftp_server": cand_bin,
+                        "sftp_server_command": cand_cmd,
+                        "error": "",
+                    }
+
     if proc is None:
         return {
             "ok": False,
             "sftp_server": "",
             "sftp_server_command": "",
-            "error": f"Timed out probing WSL distro '{clean_distro}': {last_exc}",
-        }
-
-    out_text = _decode_windows_cli_bytes(proc.stdout)
-    err_text = _decode_windows_cli_bytes(proc.stderr)
-    cand_set = set(_WSL_SFTP_SERVER_CANDIDATES)
-    for raw_line in out_text.splitlines():
-        cand = raw_line.strip()
-        if cand in cand_set:
-            return {
-                "ok": True,
-                "sftp_server": cand,
-                "sftp_server_command": _build_wsl_sftp_server_command(clean_distro, cand),
-                "error": "",
-            }
-
-    err_low = (out_text + "\n" + err_text).lower()
-    if "there is no distribution" in err_low or "wsl_e_distro_not_found" in err_low:
-        return {
-            "ok": False,
-            "sftp_server": "",
-            "sftp_server_command": "",
-            "error": f"WSL distro '{clean_distro}' was not found on {host}.",
+            "error": f"Timed out probing WSL distro '{clean_distro}': {last_exc or 'ssh unavailable'}",
         }
     return {
         "ok": False,
@@ -2171,44 +2281,52 @@ def _probe_wsl_distro_sftp_server(machine: MachineConfig, host: str, distro: str
     }
 
 
-def discover_windows_wsl_targets(machine: MachineConfig, host: str) -> List[Dict[str, Any]]:
+def discover_windows_wsl_targets(
+    machine: MachineConfig,
+    host: str,
+    discovered_drives: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
     """Discover WSL mapped drives (`HKCU\\Network\\Y` -> `\\\\wsl.localhost\\Ubuntu`), explicit config
     `MachineConfig.wsl_drives`, and installed non-Docker WSL distributions (`wsl.exe -l -v`) on a Windows PC.
 
-    Uses lightweight direct `reg.exe` / `wsl.exe` SSH calls (never spawns PowerShell) and probes each
-    discovered distro for its native Linux `sftp-server` binary so rclone can mount WSL directly over SFTP.
+    Uses lightweight direct `reg.exe` / `wsl.exe` SSH calls (never spawns PowerShell) and falls back to
+    pure-rclone `--sftp-server-command` verification if `/usr/bin/ssh` or Windows `DefaultShell` is unavailable.
     """
     ssh_base = _build_direct_windows_ssh_cmd(machine, host)
-    if not ssh_base:
-        return []
+    reg_ok = False
+    wsl_ok = False
 
     mapped_entries: List[Dict[str, str]] = []
-    try:
-        reg_proc = subprocess.run(
-            [*ssh_base, "C:\\Windows\\System32\\reg.exe query HKCU\\Network /s"],
-            capture_output=True,
-            timeout=8,
-            check=False,
-        )
-        reg_text = _decode_windows_cli_bytes(reg_proc.stdout)
-        if reg_text:
-            mapped_entries = _parse_windows_network_registry_wsl(reg_text)
-    except (subprocess.TimeoutExpired, OSError):
-        pass
+    if ssh_base:
+        try:
+            reg_proc = subprocess.run(
+                [*ssh_base, "C:\\Windows\\System32\\reg.exe query HKCU\\Network /s"],
+                capture_output=True,
+                timeout=6,
+                check=False,
+            )
+            reg_ok = reg_proc.returncode == 0
+            reg_text = _decode_windows_cli_bytes(reg_proc.stdout)
+            if reg_text:
+                mapped_entries = _parse_windows_network_registry_wsl(reg_text)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
 
     installed_distros: List[Dict[str, Any]] = []
-    try:
-        wsl_proc = subprocess.run(
-            [*ssh_base, "C:\\Windows\\System32\\wsl.exe -l -v"],
-            capture_output=True,
-            timeout=10,
-            check=False,
-        )
-        wsl_text = _decode_windows_cli_bytes(wsl_proc.stdout)
-        if wsl_text:
-            installed_distros = _parse_wsl_list_verbose(wsl_text)
-    except (subprocess.TimeoutExpired, OSError):
-        pass
+    if ssh_base:
+        try:
+            wsl_proc = subprocess.run(
+                [*ssh_base, "C:\\Windows\\System32\\wsl.exe -l -v"],
+                capture_output=True,
+                timeout=8,
+                check=False,
+            )
+            wsl_ok = wsl_proc.returncode == 0
+            wsl_text = _decode_windows_cli_bytes(wsl_proc.stdout)
+            if wsl_text:
+                installed_distros = _parse_wsl_list_verbose(wsl_text)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
 
     canonical_distro_names = {d["name"].lower(): d["name"] for d in installed_distros}
 
@@ -2312,6 +2430,33 @@ def discover_windows_wsl_targets(machine: MachineConfig, host: str) -> List[Dict
                     )
         except Exception:
             pass
+
+    # 5. Pure-rclone default-WSL fallback when `/usr/bin/ssh` failed on both `reg.exe` and `wsl.exe`:
+    #    test `wsl.exe -e /usr/lib/openssh/sftp-server` directly over rclone's working Go SSH client!
+    if not raw_targets and not reg_ok and not wsl_ok:
+        win_drive_letters = {
+            str(d).strip()[0].upper()
+            for d in (discovered_drives or [])
+            if str(d).strip() and str(d).strip()[0].isalpha()
+        }
+        probe_def = _probe_wsl_distro_sftp_server(machine, host, "default")
+        if probe_def.get("ok") and probe_def.get("sftp_server_command"):
+            prefer_y = "Y" not in win_drive_letters
+            fb_name = "Y" if prefer_y else "WSL"
+            fb_letter = "Y" if prefer_y else ""
+            return [
+                {
+                    "mount_name": fb_name,
+                    "drive_letter": fb_letter,
+                    "distro": "default",
+                    "wsl_root": "/",
+                    "remote_uri": format_wsl_path("default", "/"),
+                    "explicit": True,
+                    "sftp_server": str(probe_def.get("sftp_server") or ""),
+                    "sftp_server_command": str(probe_def.get("sftp_server_command") or ""),
+                    "probe_error": "",
+                }
+            ]
 
     if not raw_targets:
         return []
@@ -2642,7 +2787,9 @@ def mount_single_machine_root(
         for chost in cand_hosts:
             sftp_ping = _discover_windows_via_pure_sftp(machine, chost, mount_point)
             if sftp_ping is not None:
-                wsl_targets = discover_windows_wsl_targets(machine, chost)
+                wsl_targets = discover_windows_wsl_targets(
+                    machine, chost, discovered_drives=sftp_ping.get("drives")
+                )
                 if wsl_targets:
                     sftp_ping["wsl_targets"] = wsl_targets
                 active_ep_dict = {
@@ -2670,7 +2817,9 @@ def mount_single_machine_root(
 
     if str(ping.get("os") or "").lower() == "windows":
         machine.os = "windows"
-        wsl_targets = discover_windows_wsl_targets(machine, active_host)
+        wsl_targets = discover_windows_wsl_targets(
+            machine, active_host, discovered_drives=ping.get("drives")
+        )
         if wsl_targets:
             ping["wsl_targets"] = wsl_targets
         return _mount_windows_all_drives(machine, active_ep_dict, active_host, ping, mount_point)

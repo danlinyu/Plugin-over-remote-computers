@@ -1570,12 +1570,13 @@ class FleetTransport:
             f"_t=$(mktemp) && printf %s {b64_sh} | base64 -d > $_t && /bin/sh $_t; "
             "_r=$?; rm -f $_t; exit $_r"
         )
+        d_flag = "" if distro.strip().lower() == "default" else f"-d '{esc_distro}' "
         ps_script = (
             cls._windows_watchdog_prefix(timeout_sec)
             + "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
             + "$raw = [Console]::In.ReadLine()\n"
             + f"if (-not $raw) {{ {cls._WINDOWS_WD_STOP}; exit 1 }}\n"
-            + f"$raw | & 'C:\\Windows\\System32\\wsl.exe' -d '{esc_distro}' -e /bin/sh -c '{sh_trampoline}'\n"
+            + f"$raw | & 'C:\\Windows\\System32\\wsl.exe' {d_flag}-e /bin/sh -c '{sh_trampoline}'\n"
             + "$__rc = $LASTEXITCODE\n"
             + f"{cls._WINDOWS_WD_STOP}\n"
             + "exit $__rc\n"
@@ -1634,6 +1635,7 @@ class FleetTransport:
     ) -> str:
         """Execute a Linux shell command directly inside `wsl.exe -d <distro>` with both Windows and Linux watchdogs."""
         esc_distro = distro.replace("'", "''")
+        d_flag = "" if distro.strip().lower() == "default" else f"-d '{esc_distro}' "
         posix_script = cls._build_posix_remote_command(
             command=command,
             cwd=linux_cwd,
@@ -1653,7 +1655,7 @@ class FleetTransport:
         ps_script = (
             cls._windows_watchdog_prefix(timeout_sec)
             + "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
-            + f"& 'C:\\Windows\\System32\\wsl.exe' -d '{esc_distro}' -e /bin/sh -c '{sh_trampoline}'\n"
+            + f"& 'C:\\Windows\\System32\\wsl.exe' {d_flag}-e /bin/sh -c '{sh_trampoline}'\n"
             + "$__rc = $LASTEXITCODE\n"
             + f"{cls._WINDOWS_WD_STOP}\n"
             + "exit $__rc\n"

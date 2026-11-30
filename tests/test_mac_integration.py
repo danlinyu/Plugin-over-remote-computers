@@ -2588,6 +2588,71 @@ class TestMacIntegration(unittest.TestCase):
                 self.assertEqual(len(recovered_wsl), 1)
                 self.assertEqual(recovered_wsl[0]["mount_name"], "Y")
                 self.assertEqual(recovered_wsl[0]["distro"], "Ubuntu-26.04")
+
+                # 4. Partial `TimeoutExpired` stdout recovery when `-@cd /Y:/` stalls after `C:`..`L:` succeed
+                self.assertIn("-F", sftp_cmds[0])
+                self.assertIn("/dev/null", sftp_cmds[0])
+                self.assertIn("-4", sftp_cmds[0])
+                self.assertIn("IdentitiesOnly=yes", sftp_cmds[0])
+
+                def fake_sftp_timeout(cmd: list[str], **kw: object) -> sp.CompletedProcess[str]:
+                    partial = "".join(
+                        ["Remote working directory: /C:/Users/danli\n"]
+                        + [f"Remote working directory: /{ch}:/\n" for ch in "CDEFGHIJKL"]
+                    )
+                    raise sp.TimeoutExpired(cmd=cmd, timeout=8, output=partial)
+
+                with (
+                    patch("remote_fleet.mac_integration.Path.home", return_value=fake_home),
+                    patch("remote_fleet.mac_integration.shutil.which", return_value="/usr/bin/sftp"),
+                    patch("remote_fleet.mac_integration.subprocess.run", side_effect=fake_sftp_timeout),
+                ):
+                    disc_partial = _discover_windows_via_pure_sftp(pc, "danlin-hud.local", pc_container)
+                assert disc_partial is not None
+                self.assertEqual(disc_partial["drives"], [f"{ch}:/" for ch in "CDEFGHIJKL"])
+
+                # 5. Even with empty `mounts.json` AND completely broken `/usr/bin/sftp` + `/usr/bin/ssh`,
+                #    pure-rclone fallback actively scans `D:`..`Z:` AND mounts default WSL on `Y:`!
+                from remote_fleet.config import save_mounts_registry
+
+                save_mounts_registry({})
+                for child in list(pc_container.iterdir()) if pc_container.is_dir() else []:
+                    if child.is_symlink():
+                        child.unlink()
+                    elif child.is_dir():
+                        child.rmdir()
+
+                def fake_rclone_and_ssh(cmd: list[str], **kw: object) -> sp.CompletedProcess[str]:
+                    if cmd[0] == "/usr/local/bin/rclone" and cmd[1] == "lsf":
+                        target_arg = cmd[2]
+                        for ch in "DEFGHIJKL":
+                            if target_arg == f":sftp:/{ch}:/":
+                                return sp.CompletedProcess(cmd, 0, stdout="folder/\n", stderr="")
+                        return sp.CompletedProcess(cmd, 1, stdout="", stderr="not found")
+                    return sp.CompletedProcess(cmd, 255, stdout="", stderr="host key mismatch")
+
+                with (
+                    patch("remote_fleet.mac_integration.Path.home", return_value=fake_home),
+                    patch("remote_fleet.mac_integration.find_rclone_binary", return_value="/usr/local/bin/rclone"),
+                    patch(
+                        "remote_fleet.mac_integration._select_verified_rclone_sftp_flags",
+                        return_value=("/", ["--sftp-host", "danlin-hud.local"], ""),
+                    ),
+                    patch("remote_fleet.mac_integration.is_mounted", return_value=False),
+                    patch("remote_fleet.mac_integration.subprocess.run", side_effect=fake_rclone_and_ssh),
+                ):
+                    fb_live = _discover_windows_via_pure_sftp(pc, "danlin-hud.local", pc_container)
+                    wsl_live = discover_windows_wsl_targets(
+                        pc, "danlin-hud.local", discovered_drives=(fb_live or {}).get("drives")
+                    )
+                assert fb_live is not None
+                self.assertEqual(fb_live["drives"], [f"{ch}:/" for ch in "CDEFGHIJKL"])
+                self.assertEqual(len(wsl_live), 1)
+                self.assertEqual(wsl_live[0]["mount_name"], "Y")
+                self.assertEqual(
+                    wsl_live[0]["sftp_server_command"],
+                    r"C:\Windows\System32\wsl.exe -e /usr/lib/openssh/sftp-server",
+                )
             finally:
                 if old_cfg_dir is None:
                     os.environ.pop("REMOTE_FLEET_CONFIG_DIR", None)
