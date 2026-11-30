@@ -50,7 +50,7 @@ from remote_fleet.mount import (
     safe_lexical_resolve,
     unmount_sshfs,
 )
-from remote_fleet.transport import FleetTransport, route_uses_vpn_tunnel
+from remote_fleet.transport import EndpointStatus, FleetTransport
 
 
 SSH_BEGIN_MARKER = "# >>> remote-fleet-ssh >>>"
@@ -3112,10 +3112,11 @@ def mount_all_machines(
         _cleanup_legacy_nfsmounts(root, raw_root=raw_root)
         transport.resolve_all_endpoints(config.machines, force_refresh=True)
 
+        vpn_up = _has_active_vpn_tunnel() if non_interactive else False
         results = []
         remote_ids: List[str] = []
         for m in config.machines:
-            if non_interactive and m.is_opt_in_mount():
+            if non_interactive and m.is_opt_in_mount() and not vpn_up:
                 cdir = safe_lexical_resolve(root / m.id)
                 if not _machine_has_active_mounts(m.id, cdir) and not _get_machine_daemon_metas(m.id, cdir):
                     continue
@@ -3419,11 +3420,6 @@ def _is_macos_session_healthy() -> bool:
         return False
 
 
-OPT_IN_CHECK_INTERVAL_SEC = 60.0
-OPT_IN_RETRY_BACKOFF_MIN_SEC = 120.0
-OPT_IN_RETRY_BACKOFF_MAX_SEC = 1800.0
-
-
 def _new_machine_state() -> Dict[str, Any]:
     return {
         "fail_count": 0,
@@ -3438,42 +3434,95 @@ def _new_machine_state() -> Dict[str, Any]:
     }
 
 
-def _opt_in_auto_connect_due(
-    machine: MachineConfig,
-    machine_states: Dict[str, Dict[str, Any]],
-    now: float,
-) -> bool:
-    """Gentle auto-connect gate for an UNMOUNTED opt-in host (VPN / HPC / Slurm login node such as `hawk`).
+def _parse_ifconfig_vpn_ipv4(ifconfig_text: str) -> List[str]:
+    """Extract active non-Tailscale VPN tunnel IPv4 addresses (e.g. Cisco AnyConnect / Secure Client `utun*`/`cscotun*`)
+    from `/sbin/ifconfig` output.
 
-    Returns True only when this tick may spend ONE TCP probe on the host (and, if that answers, one mount
-    attempt). Everything here is cheap and local so an unreachable cluster can never load this Mac:
-    - `"opt_in_only": true` in fleet.json: never (strictly manual, use the host's own launcher).
-    - At most one check per `OPT_IN_CHECK_INTERVAL_SEC`, and none while a failed attempt is backing off.
-    - Hosts tagged `vpn`: only while the OS routes them through a VPN tunnel interface. That is a local
-      routing-table lookup, so NOTHING is sent toward the campus network while the VPN is disconnected.
-    - If the user unmounted it by hand (it was mounted on an earlier tick and the watcher did not detach it),
-      stay out of the way until the VPN session ends.
+    macOS system `utun0..3` interfaces (iCloud Private Relay / IDS) only carry link-local IPv6 (`fe80::`), never IPv4.
+    Tailscale uses CGNAT `100.64.0.0/10` (`100.64.*`..`100.127.*`). Any other `UP` tunnel interface (`utun*`,
+    `cscotun*`, `ppp*`, `ipsec*`, `tun*`, `tap*`, `gpd*`) carrying an IPv4 `inet` address indicates an active VPN!
     """
-    if machine.opt_in_only:
-        return False
-    st = machine_states.setdefault(machine.id, _new_machine_state())
-    if st.get("last_status") == "mounted":
-        st["last_status"] = "manual_detach"
-        st["opt_in_hold"] = True
-    if now < float(st.get("opt_in_next_check_at") or 0.0):
-        return False
-    st["opt_in_next_check_at"] = now + OPT_IN_CHECK_INTERVAL_SEC
+    vpn_ips: List[str] = []
+    in_vpn_iface = False
+    for raw_line in (ifconfig_text or "").splitlines():
+        if raw_line and not raw_line[0].isspace():
+            hdr = re.match(r"^([A-Za-z0-9_.-]+):\s+flags=[0-9a-fA-F]+<([^>]*)>", raw_line)
+            if hdr:
+                iface = hdr.group(1).lower()
+                flags = {f.strip().upper() for f in hdr.group(2).split(",") if f.strip()}
+                in_vpn_iface = bool(
+                    "UP" in flags
+                    and re.match(r"^(utun|cscotun|ppp|ipsec|tun|tap|gpd)\d*$", iface)
+                )
+            else:
+                in_vpn_iface = False
+            continue
+        if not in_vpn_iface:
+            continue
+        m_inet = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)\b", raw_line)
+        if not m_inet:
+            continue
+        ip = m_inet.group(1)
+        octets = [int(x) for x in ip.split(".")]
+        if octets[0] == 127 or (octets[0] == 169 and octets[1] == 254):
+            continue
+        if octets[0] == 100 and 64 <= octets[1] <= 127:
+            continue
+        if ip not in vpn_ips:
+            vpn_ips.append(ip)
+    return vpn_ips
 
-    tags = {str(t).strip().lower() for t in (machine.tags or []) if t}
-    if "vpn" in tags:
-        tunnel_up = route_uses_vpn_tunnel(machine.lan_host or machine.tailscale_host)
-        if tunnel_up is False:
-            st["opt_in_hold"] = False  # VPN session ended: the next session may auto-connect again
-        if tunnel_up is not True:
-            return False
-    if st.get("opt_in_hold"):
+
+def _scan_vpn_tunnel() -> bool:
+    """Zero-network local check (one `/sbin/ifconfig` run) for an active VPN tunnel (e.g. Cisco Secure Client)."""
+    ifconfig_bin = "/sbin/ifconfig" if os.path.exists("/sbin/ifconfig") else shutil.which("ifconfig")
+    if not ifconfig_bin:
         return False
-    return now >= float(st.get("next_retry_at") or 0.0)
+    try:
+        proc = subprocess.run(
+            [ifconfig_bin],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return False
+        return bool(_parse_ifconfig_vpn_ipv4(proc.stdout))
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+
+
+VPN_TUNNEL_RECHECK_SEC = 60.0
+_VPN_TUNNEL_CACHE: Dict[str, Any] = {"ts": 0.0, "ifaces": None, "val": False}
+
+
+def _invalidate_vpn_tunnel_cache() -> None:
+    _VPN_TUNNEL_CACHE["ifaces"] = None
+
+
+def _has_active_vpn_tunnel() -> bool:
+    """Is a VPN tunnel up? Answered from a cache so the watcher does not spawn `ifconfig` on every tick.
+
+    A VPN connecting or disconnecting adds or removes a `utun*` interface, and listing interface NAMES is a
+    plain syscall (`socket.if_nameindex()`), so the `ifconfig` scan only re-runs when that list changes, or
+    after `VPN_TUNNEL_RECHECK_SEC` as a safety net."""
+    try:
+        ifaces: Optional[Tuple[str, ...]] = tuple(sorted(name for _idx, name in socket.if_nameindex()))
+    except (OSError, AttributeError):
+        ifaces = None
+    now = time.monotonic()
+    if (
+        ifaces is not None
+        and _VPN_TUNNEL_CACHE.get("ifaces") == ifaces
+        and (now - float(_VPN_TUNNEL_CACHE.get("ts") or 0.0)) < VPN_TUNNEL_RECHECK_SEC
+    ):
+        return bool(_VPN_TUNNEL_CACHE.get("val"))
+    val = _scan_vpn_tunnel()
+    _VPN_TUNNEL_CACHE.update(ts=now, ifaces=ifaces, val=val)
+    return val
+
+
 
 
 def reconcile_mounts_once(
@@ -3493,9 +3542,10 @@ def reconcile_mounts_once(
     """Run one zero-SSH-while-idle lifecycle reconciliation tick across all remote machines.
 
     - Steady online: pure TCP port-22 SYN probe ONLY (~1-5ms); ZERO SSH, ZERO SFTP, ZERO HDD spin-ups!
-    - Opt-in VPN / HPC / Slurm nodes (e.g. `hawk`): while unmounted they are only considered once a minute,
-      and VPN-tagged ones only while the VPN tunnel is actually up (see `_opt_in_auto_connect_due`), so
-      they auto-connect when the VPN connects yet cost nothing and send nothing while it is down.
+    - VPN / HPC / Slurm nodes (e.g. `hawk`): completely skipped while VPN is off; automatically detected &
+      mounted when Cisco/campus VPN connects; zero port-22 `[preauth]` spam while mounted (preventing HPC
+      `fail2ban`); automatically detached when VPN disconnects. A hand-unmounted host stays unmounted for
+      the rest of that VPN session, and `"opt_in_only": true` hosts are never auto-mounted.
     - Machine goes offline/reboots: after `offline_fail_threshold` (3) consecutive TCP failures (~6-8s,
       immune to transient Wi-Fi/mDNS blips yet faster than macOS's 12s disconnect banner), cleanly detaches
       ALL mounts via DiskArbitration and stops `rclone` daemons while preserving permanent APFS containers.
@@ -3520,27 +3570,63 @@ def reconcile_mounts_once(
     if not all_remote:
         return {"ok": True, "actions": [], "needs_fast_recheck": False}
 
+    if force_health_check:
+        _invalidate_vpn_tunnel_cache()
+    vpn_active = _has_active_vpn_tunnel() if any(m.is_opt_in_mount() for m in all_remote) else False
     active_by_id: Dict[str, bool] = {}
     daemons_by_id: Dict[str, List[Tuple[str, Path, Dict[str, Any]]]] = {}
     remote_machines: List[MachineConfig] = []
+    probe_machines: List[MachineConfig] = []
+    synthesized_eps: Dict[str, EndpointStatus] = {}
 
     for m in all_remote:
         cdir = safe_lexical_resolve(root / m.id)
         dmetas = _get_machine_daemon_metas(m.id, cdir)
         hmounts = _machine_has_active_mounts(m.id, cdir, mount_table=mount_table)
-        # Unmounted VPN/HPC/Slurm login hosts (e.g. `hawk`) are not probed like LAN machines: they only join
-        # a tick when the gentle auto-connect gate says the VPN is up and a check is due.
-        if m.is_opt_in_mount() and not hmounts and not dmetas:
-            if not _opt_in_auto_connect_due(m, machine_states, now):
-                continue
+        if m.is_opt_in_mount():
+            st_prev = machine_states.setdefault(m.id, _new_machine_state())
+            if not hmounts and not dmetas:
+                if st_prev.get("last_status") == "mounted":
+                    # It was mounted on an earlier tick and the watcher did not detach it (that leaves
+                    # "offline"/"error"): the user unmounted it by hand. Do not fight them.
+                    st_prev["last_status"] = "manual_detach"
+                    st_prev["opt_in_hold"] = True
+                # VPN is off -> reset any stale VPN probe timer and skip completely (zero external packets!)
+                if not vpn_active:
+                    st_prev.pop("next_vpn_probe_at", None)
+                    st_prev["opt_in_hold"] = False  # that VPN session is over; the next one may auto-connect
+                    continue
+                if m.opt_in_only or st_prev.get("opt_in_hold"):
+                    continue
+                if now < float(st_prev.get("next_retry_at") or 0.0):
+                    continue
+                if st_prev.get("last_status") == "offline" and now < float(st_prev.get("next_vpn_probe_at") or 0.0):
+                    continue
+            elif vpn_active and not force_health_check and int(st_prev.get("fail_count") or 0) == 0:
+                # Already mounted over an active VPN tunnel -> do NOT hammer campus HPC `sshd` with raw TCP
+                # port-22 `[preauth]` probes every 4s (avoids `fail2ban`!). The VPN tunnel itself is the liveness
+                # signal: once it goes away the host is probed for real, misses, and is detached.
+                recorded_host = str((dmetas[0][2].get("host") if dmetas else "") or m.lan_host or m.id)
+                synthesized_eps[m.id] = EndpointStatus(
+                    machine_id=m.id,
+                    transport="lan",
+                    host=recorded_host,
+                    port=m.port,
+                    reachable=True,
+                    latency_ms=1.0,
+                )
         active_by_id[m.id] = hmounts
         daemons_by_id[m.id] = dmetas
         remote_machines.append(m)
+        if m.id not in synthesized_eps:
+            probe_machines.append(m)
 
     if not remote_machines:
         return {"ok": True, "actions": [], "needs_fast_recheck": False}
 
-    ep_map = transport.fast_probe_all_endpoints(remote_machines, lan_timeout=0.75, ts_timeout=1.1)
+    ep_map: Dict[str, EndpointStatus] = dict(synthesized_eps)
+    if probe_machines:
+        ep_map.update(transport.fast_probe_all_endpoints(probe_machines, lan_timeout=0.9, ts_timeout=1.2))
 
     actions: List[Dict[str, Any]] = []
     finder_refresh_paths: List[Path] = []
@@ -3600,7 +3686,6 @@ def reconcile_mounts_once(
                 # The user ejected an opt-in host (e.g. `hawk`) by hand: do not immediately mount it again.
                 st["last_status"] = "manual_detach"
                 st["opt_in_hold"] = True
-                st["opt_in_next_check_at"] = now + OPT_IN_CHECK_INTERVAL_SEC
                 continue
 
         # CASE 1: Currently MOUNTED & TCP REACHABLE
@@ -3802,15 +3887,8 @@ def reconcile_mounts_once(
                     err_cnt = int(st.get("consecutive_mount_errors") or 0) + 1
                     st["consecutive_mount_errors"] = err_cnt
                     prev_b = float(st.get("retry_backoff_sec") or 0.0)
-                    if res.get("permission_denied"):
+                    if res.get("permission_denied") or (m.is_opt_in_mount() and err_cnt >= 2):
                         next_b = 600.0
-                    elif m.is_opt_in_mount():
-                        # Be a polite guest on a shared cluster login node: 2 min, 4, 8, ... capped at 30 min.
-                        next_b = (
-                            OPT_IN_RETRY_BACKOFF_MIN_SEC
-                            if prev_b <= 0
-                            else min(OPT_IN_RETRY_BACKOFF_MAX_SEC, prev_b * 2.0)
-                        )
                     elif err_cnt >= 5:
                         next_b = 600.0
                     else:
@@ -3836,6 +3914,8 @@ def reconcile_mounts_once(
             st["consecutive_mount_errors"] = 0
             st["retry_backoff_sec"] = 0.0
             st["next_retry_at"] = 0.0
+        if m.is_opt_in_mount():
+            st["next_vpn_probe_at"] = now + 30.0
         st["partial_retries_left"] = 0
         st["partial_retry_at"] = 0.0
         st["partial_retry_delay"] = 0.0

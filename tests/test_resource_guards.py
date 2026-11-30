@@ -21,12 +21,7 @@ from unittest.mock import patch
 
 from remote_fleet import config as cfg_mod
 from remote_fleet.config import FleetConfig, MachineConfig
-from remote_fleet.transport import (
-    EndpointStatus,
-    FleetTransport,
-    route_interface_for_host,
-    route_uses_vpn_tunnel,
-)
+from remote_fleet.transport import EndpointStatus, FleetTransport
 
 
 class _EnvGuard:
@@ -416,31 +411,70 @@ class StaleMachineAddressTests(unittest.TestCase):
         self.assertLess(abs(time.monotonic() - cached_at), 5.0)
 
 
-class RouteDetectionTests(unittest.TestCase):
-    _EN = "   route to: 130.68.3.101\ndestination: default\n    gateway: 192.168.68.1\n  interface: en1\n"
-    _UTUN = "   route to: 130.68.3.101\ndestination: 130.68.0.0\n  interface: utun5\n"
+class VpnTunnelCacheTests(unittest.TestCase):
+    """The VPN check must not spawn `ifconfig` on every 4-second tick."""
 
-    def _run_with(self, stdout: str, rc: int = 0) -> bool | None:
+    def setUp(self) -> None:
+        from remote_fleet import mac_integration as mi
+
+        mi._VPN_TUNNEL_CACHE.update(ts=0.0, ifaces=None, val=False)
+
+    tearDown = setUp
+
+    def test_scan_only_reruns_when_interfaces_change_or_after_ttl(self) -> None:
+        from remote_fleet import mac_integration as mi
+
+        ifaces = {"names": [(1, "lo0"), (4, "en0"), (9, "utun0")]}
+        scans: list[int] = []
+        vpn = {"up": False}
+
+        def fake_scan() -> bool:
+            scans.append(1)
+            return vpn["up"]
+
         with (
-            patch("remote_fleet.transport.platform.system", return_value="Darwin"),
-            patch("remote_fleet.transport.os.path.exists", return_value=True),
-            patch("remote_fleet.transport._bounded_resolve_ipv4", return_value="130.68.3.101"),
-            patch(
-                "remote_fleet.transport.subprocess.run",
-                return_value=sp.CompletedProcess(["route"], rc, stdout=stdout, stderr=""),
-            ),
+            patch("remote_fleet.mac_integration.socket.if_nameindex", side_effect=lambda: list(ifaces["names"])),
+            patch("remote_fleet.mac_integration._scan_vpn_tunnel", side_effect=fake_scan),
         ):
-            return route_uses_vpn_tunnel("hawk.csam.montclair.edu")
+            for _tick in range(500):  # ~33 minutes of 4-second ticks
+                self.assertFalse(mi._has_active_vpn_tunnel())
+            self.assertEqual(len(scans), 1)
 
-    def test_tunnel_and_plain_interfaces(self) -> None:
-        self.assertIs(self._run_with(self._EN), False)
-        self.assertIs(self._run_with(self._UTUN), True)
-        self.assertIsNone(self._run_with("", rc=1))
+            # Cisco connects: a new utun interface appears -> re-scanned on the very next tick
+            vpn["up"] = True
+            ifaces["names"].append((14, "utun5"))
+            self.assertTrue(mi._has_active_vpn_tunnel())
+            self.assertTrue(mi._has_active_vpn_tunnel())
+            self.assertEqual(len(scans), 2)
 
-    def test_unresolvable_host_is_unknown(self) -> None:
-        with patch("remote_fleet.transport._bounded_resolve_ipv4", return_value=None):
-            self.assertIsNone(route_interface_for_host("no-such-host.invalid"))
-            self.assertIsNone(route_uses_vpn_tunnel("no-such-host.invalid"))
+            # Cisco disconnects: the interface goes away -> re-scanned immediately
+            vpn["up"] = False
+            ifaces["names"].pop()
+            self.assertFalse(mi._has_active_vpn_tunnel())
+            self.assertEqual(len(scans), 3)
+
+            # Safety net: even with an unchanged interface list the answer is refreshed after the TTL
+            vpn["up"] = True
+            mi._VPN_TUNNEL_CACHE["ts"] = time.monotonic() - mi.VPN_TUNNEL_RECHECK_SEC - 1.0
+            self.assertTrue(mi._has_active_vpn_tunnel())
+            self.assertEqual(len(scans), 4)
+
+            # Wake from sleep invalidates the cache outright
+            mi._invalidate_vpn_tunnel_cache()
+            mi._has_active_vpn_tunnel()
+            self.assertEqual(len(scans), 5)
+
+    def test_unlistable_interfaces_fall_back_to_scanning(self) -> None:
+        from remote_fleet import mac_integration as mi
+
+        scans: list[int] = []
+        with (
+            patch("remote_fleet.mac_integration.socket.if_nameindex", side_effect=OSError("nope")),
+            patch("remote_fleet.mac_integration._scan_vpn_tunnel", side_effect=lambda: scans.append(1) or True),
+        ):
+            self.assertTrue(mi._has_active_vpn_tunnel())
+            self.assertTrue(mi._has_active_vpn_tunnel())
+        self.assertEqual(len(scans), 2)
 
 
 class NfsHandleCacheTests(unittest.TestCase):
@@ -491,199 +525,182 @@ class NfsHandleCacheTests(unittest.TestCase):
 
 
 class OptInAutoConnectTests(unittest.TestCase):
-    """`hawk` (tags: hpc, slurm, vpn) auto-connects when the Montclair VPN is up and is free while it is down."""
+    """`hawk` (tags: hpc, slurm, vpn) auto-connects when the campus VPN is up, is never port-probed while
+    mounted or while the VPN is down, and respects a manual unmount."""
 
-    def test_hawk_lifecycle(self) -> None:
-        from remote_fleet.mac_integration import (
-            DAEMON_SCHEMA_VERSION,
-            OPT_IN_CHECK_INTERVAL_SEC,
-            OPT_IN_RETRY_BACKOFF_MIN_SEC,
-            reconcile_mounts_once,
-        )
+    def _world(self, tmp: str, machine: MachineConfig):  # type: ignore[no-untyped-def]
+        from remote_fleet.mac_integration import DAEMON_SCHEMA_VERSION, reconcile_mounts_once
         from remote_fleet.mount import parse_macos_mount_output
 
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp).resolve()
-            fake_home = tmp_path / "home"
-            daemons = fake_home / ".cache" / "remote-fleet" / "daemons"
-            daemons.mkdir(parents=True)
-            root = tmp_path / "RemoteComputers"
-            hawk_dir = root / "hawk"
-            hawk_dir.mkdir(parents=True)
+        tmp_path = Path(tmp).resolve()
+        fake_home = tmp_path / "home"
+        daemons = fake_home / ".cache" / "remote-fleet" / "daemons"
+        daemons.mkdir(parents=True)
+        root = tmp_path / "RemoteComputers"
+        container = root / machine.id
+        container.mkdir(parents=True)
+        cfg = FleetConfig(machines=[machine])
+        tr = FleetTransport(cfg)
+        w = {
+            "mounted": set(), "vpn": False, "reach": False, "mount_ok": True,
+            "probed": [], "mount_calls": [], "logs": [], "states": {}, "daemons": daemons,
+        }
 
-            hawk = MachineConfig(
-                id="hawk",
-                name="Montclair Hawk (Slurm)",
-                lan_host="hawk.csam.montclair.edu",
-                user="yud",
-                os="linux",
-                tags=["hpc", "slurm", "vpn"],
+        def table() -> dict[str, str]:
+            lines = ["/dev/disk3s1s1 on / (apfs, local)"]
+            lines += [f"127.0.0.1:/ on {mp} (nfs, nodev, nosuid, mounted by me)" for mp in sorted(w["mounted"])]
+            return parse_macos_mount_output("\n".join(lines))
+
+        def fake_mount_root(t: FleetTransport, m: MachineConfig, base_d: Path, **kw: object) -> dict[str, object]:
+            w["mount_calls"].append(m.id)
+            if not w["mount_ok"]:
+                return {"ok": False, "machine_id": m.id, "error": "SSH auth failed"}
+            mp = container / "Home"
+            mp.mkdir(parents=True, exist_ok=True)
+            w["mounted"].add(str(mp))
+            (daemons / f"{m.id}-Home.json").write_text(
+                json.dumps({"schema": DAEMON_SCHEMA_VERSION, "pid": 41001, "port": 51001, "host": m.lan_host,
+                            "machine_id": m.id, "mount_point": str(mp)}),
+                encoding="utf-8",
             )
-            cfg = FleetConfig(machines=[hawk])
-            tr = FleetTransport(cfg)
+            return {"ok": True, "machine_id": m.id, "mount_point": str(base_d / m.id)}
 
-            mounted_set: set[str] = set()
-            vpn = {"up": False, "checks": 0}
-            reach = {"up": False}
-            mount_ok = {"val": True}
-            probed: list[str] = []
-            mount_calls: list[str] = []
-            logs: list[str] = []
+        def fake_unmount(path: Path) -> dict[str, object]:
+            w["mounted"].discard(str(path.resolve()))
+            return {"ok": True, "unmounted": True, "local_path": str(path)}
 
-            def fake_route(host: str, **kw: object) -> bool:
-                vpn["checks"] += 1
-                return vpn["up"]
+        def ep_for(m: MachineConfig) -> EndpointStatus:
+            return EndpointStatus(machine_id=m.id, transport="lan" if w["reach"] else "unreachable",
+                                  host=m.lan_host, port=22, reachable=w["reach"])
 
-            def table() -> dict[str, str]:
-                lines = ["/dev/disk3s1s1 on / (apfs, local)"]
-                lines += [f"127.0.0.1:/ on {mp} (nfs, nodev, nosuid, mounted by danlinyu)" for mp in sorted(mounted_set)]
-                return parse_macos_mount_output("\n".join(lines))
+        def fake_fast_probe_all(ms: list[MachineConfig], **kw: object) -> dict[str, EndpointStatus]:
+            w["probed"].extend(m.id for m in ms)
+            return {m.id: ep_for(m) for m in ms}
 
-            def fake_mount_root(t: FleetTransport, m: MachineConfig, base_d: Path, **kw: object) -> dict[str, object]:
-                mount_calls.append(m.id)
-                if not mount_ok["val"]:
-                    return {"ok": False, "machine_id": m.id, "error": "SSH auth failed on hawk"}
-                mp = hawk_dir / "Home"
-                mp.mkdir(parents=True, exist_ok=True)
-                mounted_set.add(str(mp))
-                (daemons / "hawk-Home.json").write_text(
-                    json.dumps(
-                        {
-                            "schema": DAEMON_SCHEMA_VERSION,
-                            "pid": 41001,
-                            "port": 51001,
-                            "host": m.lan_host,
-                            "machine_id": "hawk",
-                            "mount_point": str(mp),
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-                return {"ok": True, "machine_id": m.id, "mount_point": str(base_d / m.id)}
+        patches = [
+            _EnvGuard(REMOTE_FLEET_CONFIG_DIR=str(tmp_path / "cfg"), REMOTE_FLEET_SELF="mac-mini"),
+            patch("remote_fleet.mac_integration.Path.home", return_value=fake_home),
+            patch("remote_fleet.mac_integration.platform.system", return_value="Darwin"),
+            patch("remote_fleet.mac_integration._daemons_dir", return_value=daemons),
+            patch("remote_fleet.mac_integration.get_macos_mount_table", side_effect=table),
+            patch("remote_fleet.mac_integration.is_mounted", side_effect=lambda p: str(p.resolve()) in w["mounted"]),
+            patch("remote_fleet.mac_integration.unmount_sshfs", side_effect=fake_unmount),
+            patch("remote_fleet.mac_integration._safe_kill_rclone_daemon_pid", return_value=None),
+            patch("remote_fleet.mac_integration.os.kill", return_value=None),
+            patch("remote_fleet.mac_integration._probe_mount_health", return_value="healthy"),
+            patch("remote_fleet.mac_integration.mount_single_machine_root", side_effect=fake_mount_root),
+            patch("remote_fleet.mac_integration._refresh_finder_paths", return_value=None),
+            patch("remote_fleet.mac_integration.cleanup_remote_fleet_cache", return_value={"removed_count": 0}),
+            patch("remote_fleet.mac_integration.time.sleep", return_value=None),
+            patch("remote_fleet.mac_integration._has_active_vpn_tunnel", side_effect=lambda: w["vpn"]),
+            patch.object(tr, "fast_probe_all_endpoints", side_effect=fake_fast_probe_all),
+            patch.object(tr, "resolve_endpoint", side_effect=lambda m, **kw: ep_for(m)),
+        ]
 
-            def fake_unmount(path: Path) -> dict[str, object]:
-                mounted_set.discard(str(path.resolve()))
-                return {"ok": True, "unmounted": True, "local_path": str(path)}
+        def tick(now: float, **kw: object) -> dict[str, object]:
+            return reconcile_mounts_once(cfg, tr, root, root, w["states"], now_mono=now, log_fn=w["logs"].append, **kw)
 
-            def fake_fast_probe_all(ms: list[MachineConfig], **kw: object) -> dict[str, EndpointStatus]:
-                probed.extend(m.id for m in ms)
-                return {
-                    m.id: EndpointStatus(
-                        machine_id=m.id,
-                        transport="lan" if reach["up"] else "unreachable",
-                        host=m.lan_host,
-                        port=22,
-                        reachable=reach["up"],
-                    )
-                    for m in ms
-                }
+        def user_unmounts_by_hand() -> None:
+            w["mounted"].clear()
+            for mf in daemons.glob(f"{machine.id}-*.json"):
+                mf.unlink()
 
-            def user_unmounts_by_hand() -> None:
-                mounted_set.clear()
-                for mf in daemons.glob("hawk-*.json"):
-                    mf.unlink()
+        return w, patches, tick, user_unmounts_by_hand
 
-            states: dict[str, dict[str, object]] = {}
+    @staticmethod
+    def _hawk(**extra: object) -> MachineConfig:
+        return MachineConfig(id="hawk", name="Montclair Hawk (Slurm)", lan_host="hawk.csam.montclair.edu",
+                             user="yud", os="linux", tags=["hpc", "slurm", "vpn"], **extra)  # type: ignore[arg-type]
 
-            def tick(now: float) -> dict[str, object]:
-                return reconcile_mounts_once(cfg, tr, root, root, states, now_mono=now, log_fn=logs.append)
+    def test_hawk_lifecycle(self) -> None:
+        from contextlib import ExitStack
 
-            with (
-                _EnvGuard(REMOTE_FLEET_CONFIG_DIR=str(tmp_path / "cfg"), REMOTE_FLEET_SELF="mac-mini"),
-                patch("remote_fleet.mac_integration.Path.home", return_value=fake_home),
-                patch("remote_fleet.mac_integration.platform.system", return_value="Darwin"),
-                patch("remote_fleet.mac_integration._daemons_dir", return_value=daemons),
-                patch("remote_fleet.mac_integration.get_macos_mount_table", side_effect=table),
-                patch("remote_fleet.mac_integration.is_mounted", side_effect=lambda p: str(p.resolve()) in mounted_set),
-                patch("remote_fleet.mac_integration.unmount_sshfs", side_effect=fake_unmount),
-                patch("remote_fleet.mac_integration._safe_kill_rclone_daemon_pid", return_value=None),
-                patch("remote_fleet.mac_integration.os.kill", return_value=None),
-                patch("remote_fleet.mac_integration._probe_mount_health", return_value="healthy"),
-                patch("remote_fleet.mac_integration.mount_single_machine_root", side_effect=fake_mount_root),
-                patch("remote_fleet.mac_integration._refresh_finder_paths", return_value=None),
-                patch("remote_fleet.mac_integration.cleanup_remote_fleet_cache", return_value={"removed_count": 0}),
-                patch("remote_fleet.mac_integration.time.sleep", return_value=None),
-                patch("remote_fleet.mac_integration.route_uses_vpn_tunnel", side_effect=fake_route),
-                patch.object(tr, "fast_probe_all_endpoints", side_effect=fake_fast_probe_all),
-                patch.object(tr, "resolve_endpoint", side_effect=lambda m, **kw: EndpointStatus(
-                    machine_id=m.id, transport="lan", host=m.lan_host, port=22, reachable=reach["up"]
-                )),
-            ):
-                # 1. VPN down: nothing is sent to the cluster, and even the local route check runs once a minute,
-                #    not on every 4-second tick.
-                for i in range(15):
-                    self.assertEqual(tick(100.0 + 4.0 * i)["actions"], [])
-                self.assertEqual(probed, [])
-                self.assertEqual(mount_calls, [])
-                self.assertEqual(vpn["checks"], 1)
-                tick(100.0 + OPT_IN_CHECK_INTERVAL_SEC + 1.0)
-                self.assertEqual(vpn["checks"], 2)
-                self.assertEqual(probed, [])
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            w, patches, tick, user_unmounts_by_hand = self._world(tmp, self._hawk())
+            for p in patches:
+                stack.enter_context(p)
 
-                # 2. VPN connects: within one check interval hawk is probed once and mounted automatically.
-                vpn["up"] = True
-                reach["up"] = True
-                t_up = tick(300.0)
-                self.assertEqual(t_up["actions"][0]["action"], "mounted_online")
-                self.assertEqual(mount_calls, ["hawk"])
-                self.assertEqual(len(mounted_set), 1)
-                self.assertTrue(any("mounted automatically" in line for line in logs))
+            # 1. VPN down: hawk is never probed and never mounted.
+            for i in range(30):
+                self.assertEqual(tick(100.0 + 4.0 * i)["actions"], [])
+            self.assertEqual(w["probed"], [])
+            self.assertEqual(w["mount_calls"], [])
 
-                # 3. Steady state while mounted: no further mount attempts.
-                for i in range(5):
-                    self.assertEqual(tick(304.0 + 4.0 * i)["actions"], [])
-                self.assertEqual(mount_calls, ["hawk"])
+            # 2. VPN connects: probed once and mounted automatically on the next tick.
+            w["vpn"] = True
+            w["reach"] = True
+            t_up = tick(300.0)
+            self.assertEqual(t_up["actions"][0]["action"], "mounted_online")
+            self.assertEqual(w["probed"], ["hawk"])
+            self.assertEqual(w["mount_calls"], ["hawk"])
+            self.assertTrue(any("mounted automatically" in line for line in w["logs"]))
 
-                # 4. The user unmounts hawk by hand (Unmount Hawk.command): the watcher stays out of the way
-                #    for the rest of this VPN session instead of remounting it a minute later.
-                user_unmounts_by_hand()
-                for i in range(40):
-                    tick(330.0 + 4.0 * i)
-                self.assertEqual(mount_calls, ["hawk"])
+            # 3. Steady state while mounted over the VPN: ZERO port-22 probes (no `[preauth]` noise on the
+            #    cluster's sshd, nothing for fail2ban to count) and no further mount attempts.
+            w["probed"].clear()
+            for i in range(500):
+                self.assertEqual(tick(304.0 + 4.0 * i)["actions"], [])
+            self.assertEqual(w["probed"], [])
+            self.assertEqual(w["mount_calls"], ["hawk"])
 
-                # 5. VPN disconnects, later reconnects: a new VPN session auto-connects again.
-                vpn["up"] = False
-                reach["up"] = False
-                tick(600.0)
-                vpn["up"] = True
-                reach["up"] = True
-                t_again = tick(700.0)
-                self.assertEqual(t_again["actions"][0]["action"], "mounted_online")
-                self.assertEqual(mount_calls, ["hawk", "hawk"])
+            # 4. ...except right after wake-from-sleep, when its health is verified for real.
+            tick(2400.0, force_health_check=True)
+            self.assertEqual(w["probed"], ["hawk"])
+            w["probed"].clear()
 
-                # 6. VPN drops while mounted: three missed probes, then a clean detach, then silence.
-                vpn["up"] = False
-                reach["up"] = False
-                self.assertTrue(tick(704.0)["needs_fast_recheck"])
-                self.assertTrue(tick(705.0)["needs_fast_recheck"])
-                t_det = tick(706.0)
-                self.assertEqual(t_det["actions"][0]["action"], "detached_offline")
-                self.assertEqual(len(mounted_set), 0)
-                probed.clear()
-                for i in range(30):
-                    self.assertEqual(tick(710.0 + 4.0 * i)["actions"], [])
-                self.assertEqual(probed, [])
+            # 5. The user unmounts hawk by hand: the watcher stays out of the way for this VPN session.
+            user_unmounts_by_hand()
+            for i in range(60):
+                tick(2404.0 + 4.0 * i)
+            self.assertEqual(w["mount_calls"], ["hawk"])
+            self.assertEqual(w["probed"], [])
 
-                # 7. VPN up but the mount keeps failing: retries back off 2 min, 4 min, ... (never a retry storm).
-                vpn["up"] = True
-                reach["up"] = True
-                mount_ok["val"] = False
-                calls_before = len(mount_calls)
-                t_fail = tick(1000.0)
-                self.assertEqual(t_fail["actions"][0]["action"], "mount_failed")
-                self.assertEqual(t_fail["actions"][0]["retry_in_sec"], OPT_IN_RETRY_BACKOFF_MIN_SEC)
-                for i in range(1, 29):
-                    tick(1000.0 + 4.0 * i)  # 112 seconds of ticks inside the backoff window
-                self.assertEqual(len(mount_calls), calls_before + 1)
-                t_fail2 = None
-                for i in range(40):
-                    res = tick(1121.0 + 4.0 * i)
-                    if res["actions"]:
-                        t_fail2 = res
-                        break
-                assert t_fail2 is not None
-                self.assertEqual(t_fail2["actions"][0]["retry_in_sec"], OPT_IN_RETRY_BACKOFF_MIN_SEC * 2)
-                self.assertEqual(len(mount_calls), calls_before + 2)
+            # 6. VPN disconnects and later reconnects: a new VPN session auto-connects again.
+            w["vpn"] = False
+            w["reach"] = False
+            tick(3000.0)
+            w["vpn"] = True
+            w["reach"] = True
+            self.assertEqual(tick(3100.0)["actions"][0]["action"], "mounted_online")
+            self.assertEqual(w["mount_calls"], ["hawk", "hawk"])
+
+            # 7. VPN drops while mounted: probed for real, three misses, clean detach, then silence.
+            w["vpn"] = False
+            w["reach"] = False
+            self.assertTrue(tick(3104.0)["needs_fast_recheck"])
+            self.assertTrue(tick(3105.0)["needs_fast_recheck"])
+            self.assertEqual(tick(3106.0)["actions"][0]["action"], "detached_offline")
+            self.assertEqual(len(w["mounted"]), 0)
+            w["probed"].clear()
+            for i in range(30):
+                self.assertEqual(tick(3110.0 + 4.0 * i)["actions"], [])
+            self.assertEqual(w["probed"], [])
+
+            # 8. VPN up but the mount keeps failing: one quick retry, then at most one attempt per 10 minutes.
+            w["vpn"] = True
+            w["reach"] = True
+            w["mount_ok"] = False
+            calls_before = len(w["mount_calls"])
+            fails = []
+            for i in range(400):  # ~27 minutes of ticks
+                res = tick(4000.0 + 4.0 * i)
+                fails += [a for a in res["actions"] if a["action"] == "mount_failed"]
+            self.assertEqual([f["retry_in_sec"] for f in fails][:2], [15.0, 600.0])
+            self.assertLessEqual(len(w["mount_calls"]) - calls_before, 4)
+
+    def test_explicit_opt_in_only_host_is_never_auto_mounted(self) -> None:
+        from contextlib import ExitStack
+
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            w, patches, tick, _unmount = self._world(tmp, self._hawk(opt_in_only=True))
+            for p in patches:
+                stack.enter_context(p)
+            w["vpn"] = True
+            w["reach"] = True
+            for i in range(50):
+                self.assertEqual(tick(100.0 + 4.0 * i)["actions"], [])
+            self.assertEqual(w["probed"], [])
+            self.assertEqual(w["mount_calls"], [])
 
     def test_cluster_hosts_mount_home_only_never_shared_cluster_filesystems(self) -> None:
         """A Spark's `/raid` is the user's own drive; a cluster's `/data` is a filesystem shared by everyone,
@@ -716,27 +733,8 @@ class OptInAutoConnectTests(unittest.TestCase):
             return mounted_targets
 
         spark = MachineConfig(id="spark01", name="Spark 01", os="linux", tags=["linux", "gpu", "spark"])
-        hawk = MachineConfig(id="hawk", name="Hawk", os="linux", tags=["hpc", "slurm", "vpn"])
         self.assertEqual(run_for(spark), ["/home/user", "/data", "/raid"])
-        self.assertEqual(run_for(hawk), ["/home/user"])
-
-    def test_opt_in_only_machine_is_never_auto_probed(self) -> None:
-        from remote_fleet.mac_integration import _opt_in_auto_connect_due
-
-        manual = MachineConfig(id="cluster", name="Manual cluster", lan_host="login.example.edu", opt_in_only=True)
-        with patch("remote_fleet.mac_integration.route_uses_vpn_tunnel", side_effect=AssertionError("checked")):
-            for now in (0.0, 100.0, 10_000.0):
-                self.assertFalse(_opt_in_auto_connect_due(manual, {}, now))
-
-    def test_unknown_route_never_probes_and_never_clears_a_manual_hold(self) -> None:
-        from remote_fleet.mac_integration import _opt_in_auto_connect_due
-
-        hawk = MachineConfig(id="hawk", name="Hawk", lan_host="hawk.csam.montclair.edu", tags=["vpn", "slurm"])
-        states: dict[str, dict[str, object]] = {"hawk": {"last_status": "mounted"}}
-        with patch("remote_fleet.mac_integration.route_uses_vpn_tunnel", return_value=None):
-            self.assertFalse(_opt_in_auto_connect_due(hawk, states, 100.0))
-        self.assertTrue(states["hawk"]["opt_in_hold"])
-        self.assertEqual(states["hawk"]["last_status"], "manual_detach")
+        self.assertEqual(run_for(self._hawk()), ["/home/user"])
 
 
 if __name__ == "__main__":

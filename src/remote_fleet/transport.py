@@ -774,67 +774,7 @@ def _run_local_worker(req: Dict[str, Any]) -> Dict[str, Any]:
     return ns["handle"](req)
 
 
-_TUNNEL_INTERFACE_PREFIXES = ("utun", "tun", "tap", "ipsec", "ppp", "wg", "gpd")
 _PROBE_THREAD_STATE = threading.local()
-
-
-def _bounded_resolve_ipv4(host: str, hard_cap_s: float = 2.0) -> Optional[str]:
-    """Resolve `host` to one IPv4 address on a daemon thread so a stalled resolver never blocks the caller."""
-    target = (host or "").strip()
-    if not target:
-        return None
-    if _is_ip_literal(target):
-        return target
-    out: Dict[str, str] = {}
-
-    def _worker() -> None:
-        try:
-            for info in socket.getaddrinfo(target, None, socket.AF_INET, socket.SOCK_STREAM):
-                out["ip"] = str(info[4][0])
-                return
-        except Exception:
-            pass
-
-    t = threading.Thread(target=_worker, daemon=True)
-    t.start()
-    t.join(timeout=max(0.2, hard_cap_s))
-    return out.get("ip")
-
-
-def route_interface_for_host(host: str, timeout_sec: float = 2.0) -> Optional[str]:
-    """Return the name of the network interface the OS would use to reach `host`, or None if unknown.
-
-    Purely local (`route -n get` / `ip route get`): sends NO packets to `host`."""
-    ip = _bounded_resolve_ipv4(host, hard_cap_s=timeout_sec)
-    if not ip:
-        return None
-    system = platform.system().lower()
-    if system == "darwin" and os.path.exists("/sbin/route"):
-        cmd, pattern = ["/sbin/route", "-n", "get", ip], r"^\s*interface:\s*(\S+)"
-    elif system == "linux" and shutil.which("ip"):
-        cmd, pattern = ["ip", "route", "get", ip], r"\bdev\s+(\S+)"
-    else:
-        return None
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec, check=False)
-    except (subprocess.TimeoutExpired, OSError):
-        return None
-    if proc.returncode != 0:
-        return None
-    m = re.search(pattern, proc.stdout or "", re.MULTILINE)
-    return m.group(1) if m else None
-
-
-def route_uses_vpn_tunnel(host: str, timeout_sec: float = 2.0) -> Optional[bool]:
-    """Return True if traffic to `host` leaves through a VPN tunnel interface (`utun*`, `ppp*`, ...),
-    False if it leaves through a normal interface (VPN disconnected), or None if that cannot be determined.
-
-    Lets the watcher know a VPN-gated host (e.g. `hawk`) is worth probing WITHOUT sending a single packet
-    toward the campus network while the VPN is down."""
-    iface = route_interface_for_host(host, timeout_sec=timeout_sec)
-    if not iface:
-        return None
-    return iface.lower().startswith(_TUNNEL_INTERFACE_PREFIXES)
 
 
 class FleetTransport:
