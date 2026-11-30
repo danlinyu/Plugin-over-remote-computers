@@ -60,7 +60,7 @@ LAUNCH_AGENT_LABEL = "com.remote-fleet.automount"
 LOGIN_APP_NAME = "Remote Fleet Mount"
 LOGIN_APP_BUNDLE_ID = "com.remote-fleet.login-mount"
 LOGIN_APP_EXECUTABLE = "RemoteFleetMount"
-LOGIN_APP_VERSION = "v2"
+LOGIN_APP_VERSION = "v3"
 LOGIN_FALLBACK_AGENT_LABEL = "com.remote-fleet.login-mount"
 
 
@@ -3145,12 +3145,33 @@ def reconcile_mounts_once(
         return {"ok": True, "actions": [], "needs_fast_recheck": False}
 
     mount_table = get_macos_mount_table()
-    ep_map = transport.fast_probe_all_endpoints(remote_machines)
+    ep_map = transport.fast_probe_all_endpoints(remote_machines, lan_timeout=0.55, ts_timeout=0.85)
 
     actions: List[Dict[str, Any]] = []
     finder_refresh_paths: List[Path] = []
     needs_fast_recheck = False
     detached_any = False
+
+    def _schedule_partial_retry(state: Dict[str, Any], res_dict: Dict[str, Any], is_followup: bool) -> None:
+        if res_dict.get("failed_drives"):
+            if not is_followup:
+                state["partial_retries_left"] = 3
+                state["partial_retry_delay"] = 15.0
+                state["partial_retry_at"] = now + 15.0
+            else:
+                rem = max(0, int(state.get("partial_retries_left") or 0) - 1)
+                state["partial_retries_left"] = rem
+                if rem > 0:
+                    next_d = min(60.0, max(15.0, float(state.get("partial_retry_delay") or 15.0) * 2.0))
+                    state["partial_retry_delay"] = next_d
+                    state["partial_retry_at"] = now + next_d
+                else:
+                    state["partial_retry_at"] = 0.0
+                    state["partial_retry_delay"] = 0.0
+        else:
+            state["partial_retries_left"] = 0
+            state["partial_retry_at"] = 0.0
+            state["partial_retry_delay"] = 0.0
 
     for m in remote_machines:
         container_dir = safe_lexical_resolve(root / m.id)
@@ -3161,6 +3182,9 @@ def reconcile_mounts_once(
                 "fail_count": 0,
                 "next_retry_at": 0.0,
                 "retry_backoff_sec": 0.0,
+                "partial_retry_at": 0.0,
+                "partial_retries_left": 0,
+                "partial_retry_delay": 0.0,
                 "last_status": "unknown",
                 "last_host": "",
             },
@@ -3235,6 +3259,7 @@ def reconcile_mounts_once(
                             if res.get("ok"):
                                 st["last_status"] = "mounted"
                                 st["last_host"] = ep.host
+                                _schedule_partial_retry(st, res, is_followup=False)
                                 finder_refresh_paths.extend([root, container_dir])
                                 actions.append({"machine_id": m.id, "action": "remounted", "host": ep.host})
                             else:
@@ -3246,6 +3271,31 @@ def reconcile_mounts_once(
                                     {"machine_id": m.id, "action": "remount_failed", "error": res.get("error")}
                                 )
                             continue
+
+            # Follow-up retry for any slow drive or cold-booting WSL2 (`Y:`) that failed right after PC boot
+            if int(st.get("partial_retries_left") or 0) > 0 and now >= float(st.get("partial_retry_at") or 0.0):
+                with _try_acquire_mount_lock() as locked:
+                    if locked:
+                        transport.resolve_endpoint(m, force_refresh=True)
+                        res_p = mount_single_machine_root(transport, m, root, from_login_app=False)
+                        if res_p.get("ok"):
+                            _schedule_partial_retry(st, res_p, is_followup=True)
+                            finder_refresh_paths.extend([root, container_dir])
+                            if log_fn:
+                                remaining = len(res_p.get("failed_drives") or [])
+                                log_fn(
+                                    f"{m.id}: follow-up mount check completed "
+                                    f"({remaining} pending drive(s))"
+                                )
+                            actions.append(
+                                {
+                                    "machine_id": m.id,
+                                    "action": "partial_retry_mounted",
+                                    "remaining_failed": len(res_p.get("failed_drives") or []),
+                                }
+                            )
+                        else:
+                            _schedule_partial_retry(st, {"failed_drives": ["retry"]}, is_followup=True)
 
             st["last_status"] = "mounted"
             st["last_host"] = ep.host
@@ -3272,6 +3322,9 @@ def reconcile_mounts_once(
                     st["fail_count"] = 0
                     st["retry_backoff_sec"] = 0.0
                     st["next_retry_at"] = 0.0
+                    st["partial_retries_left"] = 0
+                    st["partial_retry_at"] = 0.0
+                    st["partial_retry_delay"] = 0.0
                     st["last_status"] = "offline"
                     detached_any = True
                     finder_refresh_paths.extend([root, container_dir])
@@ -3308,6 +3361,7 @@ def reconcile_mounts_once(
                     st["next_retry_at"] = 0.0
                     st["last_status"] = "mounted"
                     st["last_host"] = ep.host
+                    _schedule_partial_retry(st, res, is_followup=False)
                     finder_refresh_paths.extend([root, container_dir])
                     if raw_root != root and raw_root.exists():
                         finder_refresh_paths.append(raw_root)
@@ -3339,6 +3393,9 @@ def reconcile_mounts_once(
         st["fail_count"] = 0
         st["retry_backoff_sec"] = 0.0
         st["next_retry_at"] = 0.0
+        st["partial_retries_left"] = 0
+        st["partial_retry_at"] = 0.0
+        st["partial_retry_delay"] = 0.0
         st["last_status"] = "offline"
 
     if detached_any:
@@ -3359,7 +3416,7 @@ def reconcile_mounts_once(
 
 def watch_fleet_mounts(
     base_dir: Optional[Path] = None,
-    interval_sec: float = 5.0,
+    interval_sec: float = 3.0,
     from_login_app: bool = False,
     once: bool = False,
     log_fn: Optional[Callable[[str], None]] = None,
@@ -3367,8 +3424,8 @@ def watch_fleet_mounts(
     """Run the lightweight on-demand mount lifecycle watcher.
 
     Uses pure TCP port-22 probes (zero SSH/PowerShell/HDD-wakeup while idle) to automatically detach
-    mounts within seconds when a PC shuts down or restarts, and automatically remount them when it
-    comes back online or when macOS wakes from sleep.
+    mounts within ~5-7s when a PC shuts down or restarts (beating macOS's 12s disconnect alert), and
+    automatically remount them when it comes back online or when macOS wakes from sleep.
     """
     cache_dir = Path.home() / ".cache" / "remote-fleet"
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -3481,7 +3538,7 @@ def watch_fleet_mounts(
                 return 0
 
             sleep_sec = (
-                min(1.5, max(0.5, float(interval_sec)))
+                min(0.8, max(0.4, float(interval_sec)))
                 if tick.get("needs_fast_recheck")
                 else max(1.0, float(interval_sec))
             )
@@ -3895,6 +3952,7 @@ final class WatcherHost: NSObject, NSApplicationDelegate, @unchecked Sendable {
     private var lockHandle: FileHandle?
     private var sigTermSource: DispatchSourceSignal?
     private var sigIntSource: DispatchSourceSignal?
+    private var wsObservers: [NSObjectProtocol] = []
 
     init(cfg: LoginMountConfig, lockHandle: FileHandle) {
         self.cfg = cfg
@@ -3923,7 +3981,7 @@ final class WatcherHost: NSObject, NSApplicationDelegate, @unchecked Sendable {
         self.sigIntSource = intSrc
 
         let wsCenter = NSWorkspace.shared.notificationCenter
-        wsCenter.addObserver(
+        let wakeObs = wsCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
@@ -3931,7 +3989,7 @@ final class WatcherHost: NSObject, NSApplicationDelegate, @unchecked Sendable {
             logLine("macOS woke from sleep; signaling watcher to verify mounts.")
             self?.signalChildWake()
         }
-        wsCenter.addObserver(
+        let powerObs = wsCenter.addObserver(
             forName: NSWorkspace.willPowerOffNotification,
             object: nil,
             queue: .main
@@ -3939,6 +3997,7 @@ final class WatcherHost: NSObject, NSApplicationDelegate, @unchecked Sendable {
             logLine("macOS logging out / shutting down; stopping watcher.")
             self?.stopChildOnly()
         }
+        self.wsObservers = [wakeObs, powerObs]
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
             self?.runSupervisorLoop()

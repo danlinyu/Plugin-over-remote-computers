@@ -1963,9 +1963,9 @@ class TestMacIntegration(unittest.TestCase):
             self.assertFalse((cache / "repair_sidebar_v1.swift").exists())
             self.assertFalse(legacy_rclone.exists())
 
-    def test_unmount_sshfs_falls_through_to_umount_force_when_diskutil_fails(self) -> None:
-        """If `diskutil unmount force` fails on a wedged macOS NFS mount, `unmount_sshfs` MUST fall through
-        to `/sbin/umount -f` instead of breaking out of the candidate loop early."""
+    def test_unmount_sshfs_tries_fast_umount_first_and_falls_through_to_diskutil(self) -> None:
+        """On macOS, `unmount_sshfs` tries fast `/sbin/umount -f` first (avoids 5-8s DiskArbitration stalls)
+        and MUST fall through to `diskutil unmount force` if `/sbin/umount -f` fails."""
         import subprocess as sp
         from unittest.mock import patch
 
@@ -1979,10 +1979,10 @@ class TestMacIntegration(unittest.TestCase):
 
             def fake_run(cmd: list[str], **kwargs: object) -> sp.CompletedProcess[str]:
                 seen_cmds.append(list(cmd))
-                if "diskutil" in cmd[0]:
-                    # Simulate DiskArbitration failing on wedged NFS mount
-                    return sp.CompletedProcess(cmd, 1, stdout="", stderr="Unmount failed")
                 if "umount" in cmd[0]:
+                    # Simulate `/sbin/umount -f` failing -> MUST fall through to `diskutil unmount force`
+                    return sp.CompletedProcess(cmd, 1, stdout="", stderr="Resource busy")
+                if "diskutil" in cmd[0]:
                     state["mounted"] = False
                     return sp.CompletedProcess(cmd, 0, stdout="", stderr="")
                 return sp.CompletedProcess(cmd, 1, stdout="", stderr="")
@@ -2000,8 +2000,8 @@ class TestMacIntegration(unittest.TestCase):
             self.assertTrue(res["ok"], res)
             self.assertTrue(res["unmounted"])
             self.assertEqual(len(seen_cmds), 2)
-            self.assertIn("diskutil", seen_cmds[0][0])
-            self.assertIn("umount", seen_cmds[1][0])
+            self.assertIn("umount", seen_cmds[0][0])
+            self.assertIn("diskutil", seen_cmds[1][0])
 
     def test_fast_probe_endpoint_primary_fast_path_and_parallel_dhcp_fallback(self) -> None:
         """Verify `FleetTransport.fast_probe_endpoint`:
@@ -2278,7 +2278,7 @@ class TestMacIntegration(unittest.TestCase):
                     patch("remote_fleet.mac_integration._refresh_finder_paths", side_effect=lambda ps: refreshed.append(list(ps))),
                     patch("remote_fleet.mac_integration.cleanup_remote_fleet_cache", return_value={"removed_count": 0}),
                     patch("remote_fleet.mac_integration.time.sleep", return_value=None),
-                    patch.object(tr, "fast_probe_all_endpoints", side_effect=lambda ms: {m.id: current_ep["ep"] for m in ms}),
+                    patch.object(tr, "fast_probe_all_endpoints", side_effect=lambda ms, **kw: {m.id: current_ep["ep"] for m in ms}),
                     patch.object(tr, "resolve_endpoint", side_effect=lambda m, **kw: current_ep["ep"]),
                 ):
                     # Tick A: Steady online -> ZERO mount calls, ZERO `_probe_mount_health`!
@@ -2295,8 +2295,8 @@ class TestMacIntegration(unittest.TestCase):
                     self.assertEqual(t_b["actions"][0]["action"], "probe_missed")
                     self.assertEqual(len(mounted_set), 3)
 
-                    # Tick C: 2nd failed TCP probe (~1.5s later) -> IMMEDIATELY detaches ALL PC mounts cleanly!
-                    t_c = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=106.5)
+                    # Tick C: 2nd failed TCP probe (~0.8s later) -> IMMEDIATELY detaches ALL PC mounts cleanly!
+                    t_c = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=105.8)
                     self.assertFalse(t_c["needs_fast_recheck"])
                     self.assertEqual(t_c["actions"][0]["action"], "detached_offline")
                     self.assertEqual(len(mounted_set), 0)
@@ -2344,6 +2344,44 @@ class TestMacIntegration(unittest.TestCase):
                     current_ep["ep"] = dhcp_ep
                     t_g3 = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=305.0)
                     self.assertEqual(t_g3["actions"][0]["action"], "mounted_online")
+
+                    # Tick H: Partial post-reboot mount (e.g. C..L mount immediately, WSL Y: still cold-booting)
+                    # automatically triggers a follow-up check 15s later and picks up Y: cleanly!
+                    mounted_set.clear()
+                    for mf in daemons.glob("pc-*.json"):
+                        mf.unlink()
+                    partial_step = {"n": 0}
+
+                    def fake_partial_then_complete(
+                        transport_arg: FleetTransport, m: MachineConfig, base_d: Path, **kw: object
+                    ) -> dict[str, object]:
+                        partial_step["n"] += 1
+                        _populate_pc_mounts(host=dhcp_ep.host)
+                        if partial_step["n"] == 1:
+                            return {
+                                "ok": True,
+                                "machine_id": m.id,
+                                "mount_point": str(base_d / m.id),
+                                "failed_drives": ["Y: (WSL Ubuntu): cold-booting"],
+                            }
+                        return {"ok": True, "machine_id": m.id, "mount_point": str(base_d / m.id)}
+
+                    with patch(
+                        "remote_fleet.mac_integration.mount_single_machine_root",
+                        side_effect=fake_partial_then_complete,
+                    ):
+                        t_h1 = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=400.0)
+                        self.assertEqual(t_h1["actions"][0]["action"], "mounted_online")
+                        # Before 15s -> no follow-up yet
+                        t_h2 = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=405.0)
+                        self.assertEqual(t_h2["actions"], [])
+                        # At +15s -> automatic follow-up picks up missing WSL Y: and clears pending retries!
+                        t_h3 = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=415.0)
+                        self.assertEqual(t_h3["actions"][0]["action"], "partial_retry_mounted")
+                        self.assertEqual(t_h3["actions"][0]["remaining_failed"], 0)
+                        # Subsequent tick -> zero extra follow-ups!
+                        t_h4 = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=440.0)
+                        self.assertEqual(t_h4["actions"], [])
 
                 # 4. `stop_mount_watcher` never kills a recycled unrelated PID (e.g. Finder)
                 (fake_home / ".cache" / "remote-fleet" / "watcher.pid").write_text("99991\n", encoding="utf-8")

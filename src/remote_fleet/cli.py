@@ -993,7 +993,7 @@ def cmd_watch_mounts(args: argparse.Namespace) -> int:
     base = Path(args.dir).expanduser() if args.dir else None
     from_login_app = bool(getattr(args, "from_login_app", False))
     once = bool(getattr(args, "once", False))
-    interval = float(getattr(args, "interval", 5.0) or 5.0)
+    interval = float(getattr(args, "interval", 3.0) or 3.0)
     return watch_fleet_mounts(
         base_dir=base,
         interval_sec=interval,
@@ -1243,7 +1243,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run lightweight on-demand mount watcher (auto-disconnects offline PCs, auto-reconnects when online)",
     )
     p_wm.add_argument("--dir", help="Mount root directory (default: ~/RemoteComputers)")
-    p_wm.add_argument("--interval", type=float, default=5.0, help="TCP probe interval in seconds (default: 5.0)")
+    p_wm.add_argument("--interval", type=float, default=3.0, help="TCP probe interval in seconds (default: 3.0)")
     p_wm.add_argument("--once", action="store_true", help="Run a single reconciliation tick and exit")
     p_wm.add_argument("--stop", action="store_true", help="Stop any running background mount watcher")
     p_wm.add_argument("--status", action="store_true", help="Check whether the background mount watcher is running")
