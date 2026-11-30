@@ -453,8 +453,16 @@ def handle(req: dict) -> dict:
             return {"ok": False, "error": "old_text must be non-empty"}
         new_text = str(req["new_text"])
         replace_all = bool(req.get("replace_all", False))
-        original = target.read_text(encoding="utf-8")
+        # Byte-faithful: no newline translation, so an edit never rewrites the file's other line endings.
+        with open(target, "r", encoding="utf-8", newline="") as fh:
+            original = fh.read()
         count = original.count(old_text)
+        if count == 0 and "\r\n" in original and "\n" in old_text and "\r\n" not in old_text:
+            # A Windows-style (CRLF) file edited with "\n" text: match it, and write the replacement in CRLF too.
+            crlf_old = old_text.replace("\n", "\r\n")
+            if crlf_old in original:
+                old_text, new_text = crlf_old, new_text.replace("\r\n", "\n").replace("\n", "\r\n")
+                count = original.count(old_text)
         if count == 0:
             return {"ok": False, "error": f"old_text not found in {target}"}
         if count > 1 and not replace_all:
@@ -463,7 +471,8 @@ def handle(req: dict) -> dict:
                 "error": f"old_text matched {count} times in {target}; provide more surrounding context or set replace_all=true",
             }
         updated = original.replace(old_text, new_text) if replace_all else original.replace(old_text, new_text, 1)
-        target.write_text(updated, encoding="utf-8")
+        with open(target, "w", encoding="utf-8", newline="") as fh:
+            fh.write(updated)
         diff_lines = list(
             difflib.unified_diff(
                 original.splitlines(),
