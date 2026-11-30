@@ -429,7 +429,11 @@ def _daemons_dir() -> Path:
 
 def _remove_tree_in_background(doomed: Path) -> None:
     """Delete `doomed` with a detached, lowest-priority `rm -rf` so removing a huge tree (an NFS handle
-    cache can hold millions of tiny files) never stalls a mount or the watcher loop."""
+    cache can hold millions of tiny files) never stalls a mount or the watcher loop.
+
+    Refuses anything but a `.trash-*` entry directly inside an `nfs-handles` directory."""
+    if not (doomed.name.startswith(".trash-") and doomed.parent.name == "nfs-handles") or doomed.is_symlink():
+        return
     doomed_str = str(doomed)
     if os.name != "posix" or not os.path.exists("/bin/rm"):
         shutil.rmtree(doomed_str, ignore_errors=True)
@@ -581,30 +585,27 @@ def _probe_mount_health(
 
 
 def _safe_kill_rclone_daemon_pid(pid: int) -> None:
-    """Terminate `pid` ONLY if it is NOT an unrelated recycled process after a reboot.
+    """Terminate `pid` ONLY if `ps` positively identifies it as `rclone ... serve nfs`.
 
-    After a Mac reboot, PIDs saved in `~/.cache/remote-fleet/daemons/*.json` can be reassigned
-    by macOS to unrelated user apps (e.g. Finder, Dock, Antigravity, Tailscale). Checking
-    `ps -p <pid> -o command=` guarantees we never send `SIGTERM` to a non-rclone process.
+    After a Mac reboot, PIDs saved in `~/.cache/remote-fleet/daemons/*.json` can be reassigned by macOS to
+    unrelated apps (Finder, Dock, an editor). Fails closed: if `ps` is missing, times out, reports no such
+    process or prints nothing, nothing is signalled (leftover daemons are swept later by
+    `_kill_orphan_rclone_serve_daemons`, which matches on the command line).
     """
     if pid <= 0 or pid == os.getpid():
         return
     ps_bin = "/bin/ps" if os.path.exists("/bin/ps") else shutil.which("ps")
-    if ps_bin:
-        try:
-            chk = subprocess.run(
-                [ps_bin, "-p", str(pid), "-o", "command="],
-                capture_output=True,
-                text=True,
-                timeout=2,
-                check=False,
-            )
-            if chk.returncode == 0:
-                cmdline = chk.stdout.strip().lower()
-                if cmdline and ("rclone" not in cmdline or "serve nfs" not in cmdline):
-                    return
-        except (subprocess.TimeoutExpired, OSError):
-            pass
+    if not ps_bin:
+        return
+    try:
+        chk = subprocess.run(
+            [ps_bin, "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=2, check=False
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return
+    cmdline = (chk.stdout or "").strip().lower() if chk.returncode == 0 else ""
+    if "rclone" not in cmdline or "serve nfs" not in cmdline:
+        return
     try:
         os.kill(pid, signal.SIGTERM)
     except Exception:
@@ -612,9 +613,14 @@ def _safe_kill_rclone_daemon_pid(pid: int) -> None:
 
 
 def _teardown_mount_and_daemon(mount_point: Path, log_stem: str) -> None:
-    """Unmount FIRST, then terminate the backing `rclone serve nfs` daemon (never kill before unmount!)."""
+    """Unmount FIRST, then terminate the backing `rclone serve nfs` daemon (never kill before unmount!).
+
+    If the mount refuses to detach, the daemon and its record are left alone: killing the server under an
+    attached NFS mount leaves a dead mount nothing remembers, and the next mount would be stacked on it."""
     if is_mounted(mount_point):
         unmount_sshfs(mount_point)
+        if is_mounted(mount_point):
+            return
 
     meta_file = _daemons_dir() / f"{log_stem}.json"
     if meta_file.is_file():
@@ -691,6 +697,12 @@ def _mount_sftp_directory(
 
     # Tear down any dead, wedged, or legacy hard `nfsmount` cleanly BEFORE remounting
     _teardown_mount_and_daemon(mount_point, log_stem)
+    if is_mounted(mount_point):
+        return {
+            "ok": False,
+            "machine_id": machine.id,
+            "error": f"Could not detach the unresponsive mount at {mount_point}; not stacking a new mount on it.",
+        }
 
     is_macos = platform.system().lower() == "darwin"
     rclone_bin = find_rclone_binary()
@@ -903,6 +915,13 @@ def _mount_sftp_directory(
                         "verified_rclone_path": verified_rclone_path,
                     }
                 _teardown_mount_and_daemon(mount_point, log_stem)
+                if is_mounted(mount_point):
+                    # Unhealthy right after mounting and it will not detach: leave daemon + record for the watcher
+                    return {
+                        "ok": False,
+                        "machine_id": machine.id,
+                        "error": f"Mounted {mount_point} but it does not respond and could not be detached.",
+                    }
 
             if proc.poll() is None:
                 try:
@@ -2741,6 +2760,8 @@ def unmount_machine_mounts(
             for child in list(resolved_dir.iterdir()):
                 if child.name in (".DS_Store", ".metadata_never_index"):
                     continue
+                if normalize_mount_path(str(child)) in still_mounted_norms:
+                    continue  # never stat a mount point that refused to unmount: a dead server blocks the call
                 if child.is_symlink():
                     if child.name in ("Home", "WSL", "Projects", "Workspace"):
                         try:
@@ -3342,9 +3363,9 @@ def stop_mount_watcher(home_dir: Optional[Path] = None) -> bool:
 
 
 @contextmanager
-def _try_acquire_mount_lock(cache_dir: Optional[Path] = None) -> Iterator[bool]:
-    """Non-blocking `mount-all.lock` context manager so background watcher mutations never collide
-    with a manual `fleet mount-all` or `fleet unmount-all`."""
+def _try_acquire_mount_lock(cache_dir: Optional[Path] = None, blocking: bool = False) -> Iterator[bool]:
+    """`mount-all.lock` context manager (non-blocking unless `blocking`) so background watcher mutations
+    never collide with a manual `fleet mount-all` or `fleet unmount-all`. Yields whether the lock is held."""
     lock_dir = cache_dir or (Path.home() / ".cache" / "remote-fleet")
     lock_dir.mkdir(parents=True, exist_ok=True)
     lock_fp = open(lock_dir / "mount-all.lock", "w", encoding="utf-8")
@@ -3352,7 +3373,7 @@ def _try_acquire_mount_lock(cache_dir: Optional[Path] = None) -> Iterator[bool]:
     try:
         if fcntl is not None:
             try:
-                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
                 acquired = True
             except OSError:
                 acquired = False
@@ -3428,7 +3449,16 @@ def _new_machine_state() -> Dict[str, Any]:
         "partial_retry_delay": 0.0,
         "last_status": "unknown",
         "last_host": "",
+        "seen_mounted": False,  # mounted at the end of the previous tick (and not taken away by the watcher)
+        "last_failed": False,  # the latest mount/repair attempt failed: its backoff survives offline ticks
+        "needs_repair": False,  # a health check failed and no repair has succeeded since
     }
+
+
+# A repair that lands on the Tailscale address while the LAN port answers is not repeated sooner than this
+LAN_UPGRADE_RETRY_SEC = 600.0
+# Drives still missing after the three quick follow-ups are looked for again this often
+PARTIAL_SLOW_RETRY_SEC = 600.0
 
 
 def _parse_ifconfig_vpn_ipv4(ifconfig_text: str) -> List[str]:
@@ -3582,12 +3612,16 @@ def reconcile_mounts_once(
         hmounts = _machine_has_active_mounts(m.id, cdir, mount_table=mount_table)
         if m.is_opt_in_mount():
             st_prev = machine_states.setdefault(m.id, _new_machine_state())
+            if not vpn_active:
+                st_prev["opt_in_hold"] = False  # no VPN session: a manual-unmount hold never outlives one
             if not hmounts and not dmetas:
-                if st_prev.get("last_status") == "mounted":
-                    # It was mounted on an earlier tick and the watcher did not detach it (that leaves
-                    # "offline"/"error"): the user unmounted it by hand. Do not fight them.
+                st_prev["fail_count"] = 0
+                if st_prev.get("seen_mounted"):
+                    # It was mounted on an earlier tick and the watcher did not take it away itself: the user
+                    # unmounted it by hand. Do not fight them for the rest of this VPN session.
+                    st_prev["seen_mounted"] = False
                     st_prev["last_status"] = "manual_detach"
-                    st_prev["opt_in_hold"] = True
+                    st_prev["opt_in_hold"] = bool(vpn_active)
                 # VPN is off -> reset any stale VPN probe timer and skip completely (zero external packets!)
                 if not vpn_active:
                     st_prev.pop("next_vpn_probe_at", None)
@@ -3629,6 +3663,7 @@ def reconcile_mounts_once(
     finder_refresh_paths: List[Path] = []
     needs_fast_recheck = False
     detached_any = False
+    table_norms = {normalize_mount_path(k) for k in (mount_table or {})}
 
     def _needs_partial_followup(res_dict: Dict[str, Any], machine_cfg: MachineConfig) -> bool:
         if res_dict.get("failed_drives") or res_dict.get("sftp_fallback"):
@@ -3646,32 +3681,75 @@ def reconcile_mounts_once(
     def _schedule_partial_retry(
         state: Dict[str, Any], res_dict: Dict[str, Any], machine_cfg: MachineConfig, is_followup: bool
     ) -> None:
-        if _needs_partial_followup(res_dict, machine_cfg):
-            if not is_followup:
-                state["partial_retries_left"] = 3
-                state["partial_retry_delay"] = 15.0
-                state["partial_retry_at"] = now + 15.0
-            else:
-                rem = max(0, int(state.get("partial_retries_left") or 0) - 1)
-                state["partial_retries_left"] = rem
-                if rem > 0:
-                    next_d = min(60.0, max(15.0, float(state.get("partial_retry_delay") or 15.0) * 2.0))
-                    state["partial_retry_delay"] = next_d
-                    state["partial_retry_at"] = now + next_d
-                else:
-                    state["partial_retry_at"] = 0.0
-                    state["partial_retry_delay"] = 0.0
-        else:
+        if not _needs_partial_followup(res_dict, machine_cfg):
             state["partial_retries_left"] = 0
             state["partial_retry_at"] = 0.0
             state["partial_retry_delay"] = 0.0
+        elif not is_followup:
+            state["partial_retries_left"] = 3
+            state["partial_retry_delay"] = 15.0
+            state["partial_retry_at"] = now + 15.0
+        else:
+            rem = max(0, int(state.get("partial_retries_left") or 0) - 1)
+            state["partial_retries_left"] = rem
+            if rem > 0:
+                next_d = min(60.0, max(15.0, float(state.get("partial_retry_delay") or 15.0) * 2.0))
+                state["partial_retry_delay"] = next_d
+                state["partial_retry_at"] = now + next_d
+            elif res_dict.get("failed_drives") or res_dict.get("sftp_fallback"):
+                # Drives still missing after the quick follow-ups (a disk spinning up, WSL started later):
+                # keep looking, slowly, instead of leaving the PC half-mounted until it reboots.
+                state["partial_retries_left"] = 1
+                state["partial_retry_delay"] = PARTIAL_SLOW_RETRY_SEC
+                state["partial_retry_at"] = now + PARTIAL_SLOW_RETRY_SEC
+            else:
+                state["partial_retry_at"] = 0.0
+                state["partial_retry_delay"] = 0.0
 
-    for m in remote_machines:
+    def _note_mount_success(state: Dict[str, Any], machine_cfg: MachineConfig, cdir: Path, ep_host: str) -> None:
+        state["fail_count"] = 0
+        state["consecutive_mount_errors"] = 0
+        state["retry_backoff_sec"] = 0.0
+        state["next_retry_at"] = 0.0
+        state["last_failed"] = False
+        state["needs_repair"] = False
+        state["seen_mounted"] = True
+        state["last_status"] = "mounted"
+        state["last_host"] = ep_host
+        if not is_tailscale_only_host(ep_host) and any(
+            is_tailscale_only_host(str(meta.get("host") or "")) for _s, _f, meta in _get_machine_daemon_metas(machine_cfg.id, cdir)
+        ):
+            # The LAN port answered but the mount itself only worked over Tailscale: do not "upgrade back to
+            # LAN" (unmount + remount everything) on every tick.
+            state["lan_upgrade_after"] = now + LAN_UPGRADE_RETRY_SEC
+
+    def _note_failure(state: Dict[str, Any], machine_cfg: MachineConfig, res: Dict[str, Any]) -> float:
+        err_cnt = int(state.get("consecutive_mount_errors") or 0) + 1
+        state["consecutive_mount_errors"] = err_cnt
+        prev_b = float(state.get("retry_backoff_sec") or 0.0)
+        if res.get("permission_denied") or (machine_cfg.is_opt_in_mount() and err_cnt >= 2):
+            next_b = 600.0
+        elif err_cnt >= 5:
+            next_b = 600.0
+        else:
+            next_b = 15.0 if prev_b <= 0 else min(600.0, prev_b * 2.0)
+        next_b = max(next_b, prev_b)  # a retry delay never shrinks until something succeeds
+        state["retry_backoff_sec"] = next_b
+        state["next_retry_at"] = now + next_b
+        state["last_status"] = "error"
+        state["last_failed"] = True
+        return next_b
+
+    def _reconcile_machine(m: MachineConfig) -> Optional[Dict[str, Any]]:
+        """One machine's share of the tick. Returns a dict only to end the whole tick early."""
+        nonlocal needs_fast_recheck, detached_any
         container_dir = safe_lexical_resolve(root / m.id)
         ep = ep_map[m.id]
         st = machine_states.setdefault(m.id, _new_machine_state())
         daemon_metas = daemons_by_id[m.id]
         has_mounts = active_by_id[m.id]
+        if not has_mounts:
+            st["fail_count"] = 0
 
         # If user clicked Disconnect in Finder, sweep orphaned `rclone` daemons cleanly
         if not has_mounts and daemon_metas:
@@ -3679,21 +3757,44 @@ def reconcile_mounts_once(
                 if locked:
                     unmount_machine_mounts(m.id, container_dir)
                     daemon_metas = []
-            if m.is_opt_in_mount() and st.get("last_status") == "mounted":
-                # The user ejected an opt-in host (e.g. `hawk`) by hand: do not immediately mount it again.
-                st["last_status"] = "manual_detach"
-                st["opt_in_hold"] = True
-                continue
+            if m.is_opt_in_mount():
+                if st.get("seen_mounted"):
+                    # The user ejected an opt-in host (e.g. `hawk`) by hand: do not mount it again this session.
+                    st["last_status"] = "manual_detach"
+                    st["opt_in_hold"] = bool(vpn_active)
+                st["seen_mounted"] = False
+                # Never auto-mount an opt-in host on the tick its leftovers were swept (or could not be).
+                return None
 
         # CASE 1: Currently MOUNTED & TCP REACHABLE
         if has_mounts and ep.reachable:
             prev_fails = int(st.get("fail_count") or 0)
             st["fail_count"] = 0
-            st["consecutive_mount_errors"] = 0
-            st["retry_backoff_sec"] = 0.0
-            st["next_retry_at"] = 0.0
+            st["seen_mounted"] = True
+            st["opt_in_hold"] = False  # it is mounted (again): any earlier manual-unmount hold is over
 
-            need_probe = bool(force_health_check or prev_fails > 0 or not daemon_metas)
+            # A drive the user ejected on its own: stop its daemon (the rest of the machine stays mounted).
+            ejected = [
+                (stem, meta)
+                for stem, _mf, meta in daemon_metas
+                if mount_table is not None
+                and meta.get("mount_point")
+                and normalize_mount_path(str(meta["mount_point"])) not in table_norms
+                and normalize_mount_path(str(safe_lexical_resolve(Path(str(meta["mount_point"]))))) not in table_norms
+            ]
+            if ejected and len(ejected) < len(daemon_metas):
+                with _try_acquire_mount_lock() as locked:
+                    if locked:
+                        stopped = set()
+                        for stem, meta in ejected:
+                            mp = Path(str(meta["mount_point"]))
+                            if not is_mounted(mp):  # re-checked under the lock
+                                _teardown_mount_and_daemon(mp, stem)
+                                _cleanup_unmounted_empty_dir(mp)
+                                stopped.add(stem)
+                        daemon_metas = [d for d in daemon_metas if d[0] not in stopped]
+
+            need_probe = bool(force_health_check or prev_fails > 0 or not daemon_metas or st.get("needs_repair"))
             dead_or_outdated = False
             if daemon_metas:
                 for _stem, _mf, meta in daemon_metas:
@@ -3706,10 +3807,13 @@ def reconcile_mounts_once(
                         break
                     meta_host = str(meta.get("host") or "")
                     if meta_host and ep.host and meta_host != ep.host:
-                        if is_tailscale_only_host(meta_host) and not is_tailscale_only_host(ep.host):
+                        lan_is_back = is_tailscale_only_host(meta_host) and not is_tailscale_only_host(ep.host)
+                        if not lan_is_back:
+                            need_probe = True
+                        elif now >= float(st.get("lan_upgrade_after") or 0.0):
+                            st["lan_upgrade_after"] = now + LAN_UPGRADE_RETRY_SEC
                             dead_or_outdated = True
                             break
-                        need_probe = True
                     try:
                         pid = int(meta.get("pid") or 0)
                     except (TypeError, ValueError):
@@ -3736,7 +3840,10 @@ def reconcile_mounts_once(
                 st["partial_retry_at"] = now + 2.0
 
             if dead_or_outdated or need_probe:
-                needs_repair = dead_or_outdated
+                in_backoff = now < float(st.get("next_retry_at") or 0.0)
+                # Known broken (an earlier repair could not run or failed): do not health-probe it again. A probe
+                # of a dead NFS mount can block a thread for the whole NFS timeout, every tick.
+                needs_repair = dead_or_outdated or bool(st.get("needs_repair"))
                 if not needs_repair:
                     primary = _primary_mount_for_machine(m, daemon_metas)
                     if primary is None:
@@ -3744,32 +3851,61 @@ def reconcile_mounts_once(
                     else:
                         p_stem, p_mp, _p_meta = primary
                         health = _probe_mount_health(p_mp, p_stem, timeout_sec=6.0, expected_host=ep.host)
-                        if health != "healthy":
-                            needs_repair = True
+                        needs_repair = health != "healthy"
 
                 if needs_repair:
+                    # Remembered until a repair succeeds, so a repair that could not run (lock busy, backoff)
+                    # or failed with the mounts still attached is retried instead of forgotten.
+                    st["needs_repair"] = True
+                    if in_backoff:
+                        st["last_status"] = "repair_pending"
+                        return None
                     with _try_acquire_mount_lock() as locked:
-                        if locked:
-                            if log_fn:
-                                log_fn(f"{m.id}: stale/unhealthy mount detected while online ({ep.host}); remounting cleanly")
-                            unmount_machine_mounts(m.id, container_dir)
-                            transport.resolve_endpoint(m, force_refresh=True)
-                            res = mount_single_machine_root(transport, m, root, from_login_app=False)
-                            if res.get("ok"):
-                                st["last_status"] = "mounted"
-                                st["last_host"] = ep.host
-                                _schedule_partial_retry(st, res, m, is_followup=False)
-                                finder_refresh_paths.extend([root, container_dir])
-                                actions.append({"machine_id": m.id, "action": "remounted", "host": ep.host})
-                            else:
-                                next_b = 300.0 if res.get("permission_denied") else 15.0
-                                st["retry_backoff_sec"] = next_b
-                                st["next_retry_at"] = now + next_b
-                                st["last_status"] = "error"
-                                actions.append(
-                                    {"machine_id": m.id, "action": "remount_failed", "error": res.get("error")}
-                                )
-                            continue
+                        if not locked:
+                            st["last_status"] = "repair_pending"
+                            return None
+                        if log_fn:
+                            log_fn(f"{m.id}: stale/unhealthy mount detected while online ({ep.host}); remounting cleanly")
+                        st["seen_mounted"] = False  # the watcher itself takes these mounts away
+                        detach = unmount_machine_mounts(m.id, container_dir)
+                        if detach.get("still_mounted"):
+                            # Wedged mounts refuse to detach: mounting again would stack on top of them.
+                            st["seen_mounted"] = True
+                            next_b = _note_failure(st, m, {})
+                            actions.append(
+                                {
+                                    "machine_id": m.id,
+                                    "action": "remount_failed",
+                                    "error": f"could not detach {len(detach['still_mounted'])} unresponsive mount(s)",
+                                    "retry_in_sec": next_b,
+                                }
+                            )
+                            return None
+                        transport.resolve_endpoint(m, force_refresh=True)
+                        res = mount_single_machine_root(transport, m, root, from_login_app=False)
+                        if res.get("ok"):
+                            _note_mount_success(st, m, container_dir, ep.host)
+                            _schedule_partial_retry(st, res, m, is_followup=False)
+                            finder_refresh_paths.extend([root, container_dir])
+                            actions.append({"machine_id": m.id, "action": "remounted", "host": ep.host})
+                        else:
+                            next_b = _note_failure(st, m, res)
+                            actions.append(
+                                {
+                                    "machine_id": m.id,
+                                    "action": "remount_failed",
+                                    "error": res.get("error"),
+                                    "retry_in_sec": next_b,
+                                }
+                            )
+                        return None
+                st["needs_repair"] = False
+
+            # Healthy (or not in need of a check): whatever failed before has evidently recovered.
+            st["consecutive_mount_errors"] = 0
+            st["retry_backoff_sec"] = 0.0
+            st["next_retry_at"] = 0.0
+            st["last_failed"] = False
 
             # Follow-up retry for any slow drive, sftp_fallback, or cold-booting WSL2 (`Y:`) right after PC boot
             if int(st.get("partial_retries_left") or 0) > 0 and now >= float(st.get("partial_retry_at") or 0.0):
@@ -3798,10 +3934,11 @@ def reconcile_mounts_once(
 
             st["last_status"] = "mounted"
             st["last_host"] = ep.host
-            continue
+            return None
 
         # CASE 2: Currently MOUNTED & TCP UNREACHABLE -> confirm 3x then clean auto-detach!
         if has_mounts and not ep.reachable:
+            st["seen_mounted"] = True
             st["fail_count"] = int(st.get("fail_count") or 0) + 1
             if st["fail_count"] < max(1, int(offline_fail_threshold)):
                 needs_fast_recheck = True
@@ -3816,12 +3953,15 @@ def reconcile_mounts_once(
                 with _try_acquire_mount_lock() as locked:
                     if not locked:
                         needs_fast_recheck = True
-                        continue
+                        return None
                     detach = unmount_machine_mounts(m.id, container_dir)
                     st["fail_count"] = 0
                     st["consecutive_mount_errors"] = 0
                     st["retry_backoff_sec"] = 0.0
                     st["next_retry_at"] = 0.0
+                    st["last_failed"] = False
+                    st["needs_repair"] = False
+                    st["seen_mounted"] = False
                     st["partial_retries_left"] = 0
                     st["partial_retry_at"] = 0.0
                     st["partial_retry_delay"] = 0.0
@@ -3841,27 +3981,25 @@ def reconcile_mounts_once(
                             "stopped_daemons": detach.get("stopped_daemons", 0),
                         }
                     )
-            continue
+            return None
 
         # CASE 3: Currently UNMOUNTED & TCP REACHABLE -> auto-connect on demand!
         if not has_mounts and ep.reachable:
+            st["seen_mounted"] = False
+            if m.is_opt_in_mount() and (m.opt_in_only or st.get("opt_in_hold")):
+                return None
             if now < float(st.get("next_retry_at") or 0.0):
-                continue
+                return None
             was_offline = st.get("last_status") == "offline"
             if was_offline and reconnect_settle_sec > 0:
                 time.sleep(reconnect_settle_sec)
             with _try_acquire_mount_lock() as locked:
                 if not locked:
-                    continue
+                    return None
                 transport.resolve_endpoint(m, force_refresh=True)
                 res = mount_single_machine_root(transport, m, root, from_login_app=False)
                 if res.get("ok"):
-                    st["fail_count"] = 0
-                    st["consecutive_mount_errors"] = 0
-                    st["retry_backoff_sec"] = 0.0
-                    st["next_retry_at"] = 0.0
-                    st["last_status"] = "mounted"
-                    st["last_host"] = ep.host
+                    _note_mount_success(st, m, container_dir, ep.host)
                     _schedule_partial_retry(st, res, m, is_followup=False)
                     finder_refresh_paths.extend([root, container_dir])
                     if raw_root != root and raw_root.exists():
@@ -3881,18 +4019,7 @@ def reconcile_mounts_once(
                             "actions": actions,
                             "needs_fast_recheck": False,
                         }
-                    err_cnt = int(st.get("consecutive_mount_errors") or 0) + 1
-                    st["consecutive_mount_errors"] = err_cnt
-                    prev_b = float(st.get("retry_backoff_sec") or 0.0)
-                    if res.get("permission_denied") or (m.is_opt_in_mount() and err_cnt >= 2):
-                        next_b = 600.0
-                    elif err_cnt >= 5:
-                        next_b = 600.0
-                    else:
-                        next_b = 15.0 if prev_b <= 0 else min(600.0, prev_b * 2.0)
-                    st["retry_backoff_sec"] = next_b
-                    st["next_retry_at"] = now + next_b
-                    st["last_status"] = "error"
+                    next_b = _note_failure(st, m, res)
                     if log_fn:
                         log_fn(f"{m.id}: auto-mount attempt failed ({err_str}); retrying in {int(next_b)}s")
                     actions.append(
@@ -3903,11 +4030,13 @@ def reconcile_mounts_once(
                             "retry_in_sec": next_b,
                         }
                     )
-            continue
+            return None
 
-        # CASE 4: Currently UNMOUNTED & TCP UNREACHABLE -> stay quiet; reset backoff ONLY if previously mounted/healthy
+        # CASE 4: Currently UNMOUNTED & TCP UNREACHABLE -> stay quiet. A failed attempt keeps its backoff (being
+        # offline is not a success); otherwise there is nothing to back off from.
         st["fail_count"] = 0
-        if st.get("last_status") != "error":
+        st["seen_mounted"] = False
+        if not st.get("last_failed"):
             st["consecutive_mount_errors"] = 0
             st["retry_backoff_sec"] = 0.0
             st["next_retry_at"] = 0.0
@@ -3917,6 +4046,23 @@ def reconcile_mounts_once(
         st["partial_retry_at"] = 0.0
         st["partial_retry_delay"] = 0.0
         st["last_status"] = "offline"
+        return None
+
+    for m in remote_machines:
+        try:
+            early_exit = _reconcile_machine(m)
+        except Exception as exc:  # one broken machine must never starve the others or crash the watcher
+            st_err = machine_states.setdefault(m.id, _new_machine_state())
+            st_err["needs_repair"] = bool(active_by_id.get(m.id))
+            next_b = _note_failure(st_err, m, {})
+            if log_fn:
+                log_fn(f"{m.id}: watcher error ({type(exc).__name__}: {exc}); retrying in {int(next_b)}s")
+            actions.append(
+                {"machine_id": m.id, "action": "tick_error", "error": f"{type(exc).__name__}: {exc}", "retry_in_sec": next_b}
+            )
+            continue
+        if early_exit is not None:
+            return early_exit
 
     if detached_any:
         # Hold the mount lock: cleanup deletes caches of "non-live" mounts and must never race a manual

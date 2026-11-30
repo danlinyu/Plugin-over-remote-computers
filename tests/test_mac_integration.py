@@ -678,23 +678,40 @@ class TestMacIntegration(unittest.TestCase):
             self.assertEqual(status, "unresponsive")
             self.assertLess(time.monotonic() - t0, 1.0)
 
-            # 7. Safe teardown MUST call `unmount_sshfs` BEFORE `os.kill(pid, SIGTERM)`
-            order: list[str] = []
-            with (
-                patch("remote_fleet.mac_integration.is_mounted", return_value=True),
-                patch("remote_fleet.mac_integration._daemons_dir", return_value=daemons),
-                patch(
-                    "remote_fleet.mac_integration.unmount_sshfs",
-                    side_effect=lambda _p: order.append("unmount") or {"ok": True},
-                ),
-                patch(
-                    "remote_fleet.mac_integration.os.kill",
-                    side_effect=lambda pid, sig: order.append(f"kill:{pid}:{int(sig)}"),
-                ),
-            ):
-                _teardown_mount_and_daemon(mp, "pc-C")
+            # 7. Safe teardown MUST call `unmount_sshfs` BEFORE `os.kill(pid, SIGTERM)`, and only signal a pid
+            #    that `ps` identifies as `rclone serve nfs`
+            import subprocess as _sp
 
-            self.assertEqual(order, ["unmount", f"kill:42424:{int(signal.SIGTERM)}"])
+            def fake_ps(cmd: list[str], **kw: object) -> "_sp.CompletedProcess[str]":
+                return _sp.CompletedProcess(cmd, 0, stdout="/usr/local/bin/rclone serve nfs :sftp:/C:/\n", stderr="")
+
+            def run_teardown(unmount_works: bool) -> list[str]:
+                order: list[str] = []
+                attached = {"v": True}
+
+                def fake_unmount(_p: Path) -> dict[str, object]:
+                    order.append("unmount")
+                    attached["v"] = not unmount_works
+                    return {"ok": unmount_works}
+
+                with (
+                    patch("remote_fleet.mac_integration.is_mounted", side_effect=lambda _p: attached["v"]),
+                    patch("remote_fleet.mac_integration._daemons_dir", return_value=daemons),
+                    patch("remote_fleet.mac_integration.unmount_sshfs", side_effect=fake_unmount),
+                    patch("remote_fleet.mac_integration.subprocess.run", side_effect=fake_ps),
+                    patch(
+                        "remote_fleet.mac_integration.os.kill",
+                        side_effect=lambda pid, sig: order.append(f"kill:{pid}:{int(sig)}"),
+                    ),
+                ):
+                    _teardown_mount_and_daemon(mp, "pc-C")
+                return order
+
+            # 7a. The mount refuses to detach: the daemon keeps running and stays recorded
+            self.assertEqual(run_teardown(unmount_works=False), ["unmount"])
+            self.assertTrue(meta_file.exists())
+            # 7b. Normal case
+            self.assertEqual(run_teardown(unmount_works=True), ["unmount", f"kill:42424:{int(signal.SIGTERM)}"])
             self.assertFalse(meta_file.exists())
 
     def test_macos_mount_table_parser_and_legacy_hard_nfs_cleanup(self) -> None:
@@ -1543,6 +1560,7 @@ class TestMacIntegration(unittest.TestCase):
                 ):
                     mp = container / mname
                     probe_calls = {"n": 0}
+                    mounts_before = len(mount_cmds)
 
                     def fake_probe(*args: object, **kwargs: object) -> str:
                         probe_calls["n"] += 1
@@ -1556,7 +1574,11 @@ class TestMacIntegration(unittest.TestCase):
                         patch("remote_fleet.mac_integration._probe_mount_health", side_effect=fake_probe),
                         patch("remote_fleet.mac_integration._teardown_mount_and_daemon"),
                         patch("remote_fleet.mac_integration._wait_tcp_ready", return_value=True),
-                        patch("remote_fleet.mac_integration.is_mounted", return_value=True),
+                        # attached only after this test's `/sbin/mount` call (so the stale-mount teardown succeeds)
+                        patch(
+                            "remote_fleet.mac_integration.is_mounted",
+                            side_effect=lambda _p, n0=mounts_before: len(mount_cmds) > n0,
+                        ),
                         patch("remote_fleet.mac_integration.get_macos_mount_table", return_value=None),
                         patch("remote_fleet.mac_integration._safe_sample_entries", return_value=["home", "etc"]),
                         patch(

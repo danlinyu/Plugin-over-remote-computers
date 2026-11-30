@@ -119,9 +119,15 @@ class FleetConfig:
 
     def get_machine(self, machine_id_or_name: str) -> Optional[MachineConfig]:
         needle = machine_id_or_name.strip().lower()
+        # Exact ids first, then exact names, then aliases: an old hostname listed on one machine must never
+        # shadow the id of another (`fleet exec --machine pc` would silently run on the wrong computer).
         for m in self.machines:
-            if m.id.lower() == needle or m.name.lower() == needle:
+            if m.id.lower() == needle:
                 return m
+        for m in self.machines:
+            if m.name.lower() == needle:
+                return m
+        for m in self.machines:
             if any(h.lower() == needle for h in m.hostnames):
                 return m
             if m.lan_host and m.lan_host.lower().removesuffix(".local") == needle:

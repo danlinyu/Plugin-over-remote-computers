@@ -829,6 +829,7 @@ class Monitor:
             "not_before": 0.0,  # absolute time before which no mount attempt may happen
             "offl": 0,  # ticks seen unreachable AND unmounted since that failure
             "followups": 0,  # partial follow-up attempts since the last (re)connect
+            "last_followup": -1e18,  # time of the latest follow-up attempt
             "bad": False,  # the watcher itself saw the mount unhealthy and has not repaired it yet
             "eject_seen_locked": False,  # context: a manual eject was first seen while the lock was busy
             "status_at_unmount": "",  # context: what the watcher believed when the user unmounted by hand
@@ -1045,8 +1046,11 @@ class Monitor:
                 kind = "connect" if not had_mounts else ("repair" if unmounts else "followup")
                 if kind == "followup":
                     v["followups"] += 1
-                    if v["followups"] > 3:
-                        V(Violation("I4", mid, "more than 3 partial follow-up attempts without a (re)connect"))
+                    # three quick follow-ups, then (drives still missing) at most one per PARTIAL_SLOW_RETRY_SEC
+                    if v["followups"] > 3 and now - v["last_followup"] < mi.PARTIAL_SLOW_RETRY_SEC - 1e-6:
+                        V(Violation("I4", mid, "partial follow-ups closer than the slow interval after the first 3",
+                                    detail=f"{now - v['last_followup']:.0f}s"))
+                    v["last_followup"] = now
                 else:
                     if now < v["not_before"] - 1e-6:
                         V(Violation("I4", mid, "mount attempt before the promised retry time", {

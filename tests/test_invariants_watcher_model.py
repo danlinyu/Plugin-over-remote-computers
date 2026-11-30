@@ -86,53 +86,16 @@ from remote_fleet import mac_integration as mi  # noqa: E402
 # Known counterexamples (see WatcherCounterexampleTests for the minimal trace of each)
 # --------------------------------------------------------------------------------------------------------
 KNOWN: Dict[str, str] = {
-    "W1": "orphan-daemon sweep falls through to auto-mount: `opt_in_hold` / `opt_in_only` not honoured",
-    "W2": "a manual unmount is only recognised while last_status == 'mounted'",
-    "W3": "`opt_in_hold` set while the VPN is down, or left set after a later mount: host stuck unmounted",
-    "W4": "repair path ignores/wipes the retry backoff while mounts stay attached (failed force-unmount)",
-    "W5": "mount lands on the Tailscale address while the LAN probe answers: endless remount loop",
-    "W6": "retry backoff wiped once the machine was seen unreachable on two ticks",
-    "W7": "stale mount found by the health probe is forgotten when the repair is blocked or fails",
-    "W8": "drives missing after the 3 partial follow-ups are never mounted",
-    "W9": "single-drive Finder eject leaves its rclone daemon running forever",
-    "W10": "fail_count is not reset on the unmounted paths: one stray port probe of a mounted VPN host",
+    # W1-W11 were counterexamples found by this search on 2026-11-30; all are fixed and pinned as regression
+    # tests in `WatcherRegressionTests`. The only remaining exclusion is a deliberate design decision:
     "D1": "by design: a VPN host that dies while the tunnel stays up is not noticed until a wake tick",
 }
 
 
 def classify(v: S.Violation) -> Optional[str]:
-    """Map a violation to the known counterexample it is an instance of (None = new, fails the test)."""
+    """Map a violation to a documented exception (None = a real violation, which fails the test)."""
     c = v.ctx
-    if v.inv == "I4":
-        if c.get("kind") == "repair" or c.get("mounted_and_reachable_since_failure"):
-            return "W4"
-        if c.get("kind") == "connect" and c.get("after_2_offline_ticks"):
-            return "W6"
-    elif v.inv == "L3" and c.get("mount_lands_on") == "ok_ts":
-        return "W5"
-    elif v.inv == "L4":
-        if c.get("flapping") and c.get("mode") == "ok_ts":
-            return "W5"
-        if c.get("unmount_wedged"):
-            return "W4"
-    elif v.inv == "L6":
-        return "W7"
-    elif v.inv == "L7":
-        return "W8"
-    elif v.inv == "L9" and c.get("user_ejected_one_drive"):
-        return "W9"
-    elif v.inv == "I7c":
-        if c.get("eject_seen_while_lock_busy"):
-            return "W1"
-        if c.get("watcher_status_at_unmount") != "mounted":
-            return "W2"
-    elif v.inv == "I7d":
-        return "W1"
-    elif v.inv == "L1" and c.get("watcher_hold"):
-        return "W3"
-    elif v.inv == "I7b" and c.get("watcher_fail_count_stale"):
-        return "W10"
-    elif v.inv == "L8" and c.get("opt_in") and c.get("vpn_up"):
+    if v.inv == "L8" and c.get("opt_in") and c.get("vpn_up"):
         return "D1"
     return None
 
@@ -328,15 +291,20 @@ class CheckerSelfTests(unittest.TestCase):
         self.assertIn("I1", invs)
 
     def test_a_padded_failing_trace_shrinks_to_the_minimal_one(self) -> None:
-        padded = ["mode:perm", "tick", "lock", "lock", "flip:pc", "tick", "wake", "flip:pc", "tick"]
+        """Mutant: detach after a single missed probe (I3). The padded trace shrinks to one `flip`."""
+        padded = ["tick", "lock", "lock", "wake", "tick", "flip:pc", "tick", "flip:pc", "tick"]
 
         def bad(steps: List[Tuple[str, Any, List[S.Violation]]]) -> bool:
-            return any(classify(v) == "W6" for _ev, _res, viol in steps for v in viol)
+            return any(v.inv == "I3" for _ev, _res, viol in steps for v in viol)
 
-        minimal = S.shrink(lambda: world(S.make_pc), lambda w: None, padded, bad)
-        self.assertEqual(len(minimal), 4, minimal)  # as short as the breadth-first minimum for W6
-        self.assertEqual((minimal[0], minimal.count("flip:pc")), ("mode:perm", 2), minimal)
+        def mutant(w: S.SimWorld) -> None:
+            w.tick_kwargs["offline_fail_threshold"] = 1
+            w.premount("pc")
+
+        minimal = S.shrink(lambda: world(S.make_pc), mutant, padded, bad)
+        self.assertEqual(minimal, ["flip:pc"], minimal)
         with world(S.make_pc) as w:
+            mutant(w)
             self.assertTrue(bad(w.replay(minimal)))
 
     def test_snapshot_restore_round_trips_exactly(self) -> None:
@@ -405,11 +373,11 @@ class WatcherScriptedBehaviourTests(unittest.TestCase):
         self.assertEqual(delays(S.make_hawk, "hawk", "fail", True)[:3], [15.0, 600.0, 600.0])
 
 
-class WatcherCounterexampleTests(unittest.TestCase):
-    """Minimal counterexample traces found by the model checker. Each test states the invariant with plain
-    assertions on what the simulated world observed and FAILS on current code (hence `expectedFailure`)."""
+class WatcherRegressionTests(unittest.TestCase):
+    """Minimal counterexample traces the model checker found on 2026-11-30 (each docstring describes the
+    original bug). All are fixed; each test states the invariant with plain assertions on what the simulated
+    world observed, so any regression fails here with the shortest known trace."""
 
-    @unittest.expectedFailure
     def test_W1_finder_eject_of_vpn_host_while_mount_lock_is_busy_is_remounted(self) -> None:
         """Invariant I7c. Trace: hawk mounted over the VPN -> another process holds `mount-all.lock` (e.g. a
         manual `fleet mount-all`) -> user ejects hawk in Finder -> lock released.
@@ -426,7 +394,6 @@ class WatcherCounterexampleTests(unittest.TestCase):
             steps = run(w, ["lock", "tick", "tick", "t60"])
             self.assertEqual(fx_of(steps, "mount", "hawk"), [], "ejected VPN host was mounted again")
 
-    @unittest.expectedFailure
     def test_W1_opt_in_only_host_is_auto_mounted_from_stale_daemon_records_at_startup(self) -> None:
         """Invariant I7d. Trace: an `opt_in_only` host was mounted when the Mac rebooted (or the watcher was
         restarted after a Finder eject): no mounts, but its daemon records are still on disk; the VPN is up
@@ -444,7 +411,6 @@ class WatcherCounterexampleTests(unittest.TestCase):
             steps = run(w, ["tick", "tick", "t60"])
             self.assertEqual(fx_of(steps, "mount", "vault"), [], "opt_in_only host was auto-mounted")
 
-    @unittest.expectedFailure
     def test_W2_manual_unmount_is_ignored_when_the_first_probe_after_start_was_missed(self) -> None:
         """Invariant I7c. Trace: watcher (re)starts with hawk mounted and the VPN up; hawk misses that first
         probe (last_status stays 'unknown' because CASE 2 never records what it saw); the user unmounts hawk
@@ -459,7 +425,6 @@ class WatcherCounterexampleTests(unittest.TestCase):
             steps = run(w, ["tick"] * 12 + ["t60"])
             self.assertEqual(fx_of(steps, "mount", "hawk"), [], "hand-unmounted VPN host was mounted again")
 
-    @unittest.expectedFailure
     def test_W3_hold_set_while_vpn_is_down_blocks_the_next_vpn_session(self) -> None:
         """Invariant L1. Trace: hawk auto-mounted -> VPN drops (one missed probe) -> user ejects hawk in Finder
         before the 3-miss detach -> VPN is back on the very next tick.
@@ -472,7 +437,6 @@ class WatcherCounterexampleTests(unittest.TestCase):
             run(w, ["tick"] * 10 + ["t60", "t700"])
             self.assertEqual(w.mounted["hawk"], {"Home"}, "hawk never auto-connected in the new VPN session")
 
-    @unittest.expectedFailure
     def test_W3_stale_hold_after_a_later_hand_mount_prevents_any_retry_of_a_failed_repair(self) -> None:
         """Invariant L1. Trace: user unmounts hawk by hand (hold) -> mounts it by hand again -> hawk's daemon
         dies and the watcher's repair (unmount + remount) fails once.
@@ -487,7 +451,6 @@ class WatcherCounterexampleTests(unittest.TestCase):
             run(w, ["tick"] * 10 + ["t60", "t700"])
             self.assertEqual(w.mounted["hawk"], {"Home"}, "the watcher never retried its own failed repair")
 
-    @unittest.expectedFailure
     def test_W4_failed_repair_is_retried_every_tick_while_mounts_stay_attached(self) -> None:
         """Invariants I4 / L4. Trace: pc mounted -> force-unmounts start failing (wedged NFS mount) -> the C:
         daemon dies -> the remount fails.
@@ -501,7 +464,6 @@ class WatcherCounterexampleTests(unittest.TestCase):
             steps = run(w, ["tick"] * 10)  # the next 40 s
             self.assertLessEqual(len(fx_of(steps, "mount", "pc")), 3, "repair retried without any backoff")
 
-    @unittest.expectedFailure
     def test_W5_mount_landing_on_tailscale_while_lan_answers_remounts_on_every_tick(self) -> None:
         """Invariant L3. Trace: the pc answers the LAN port probe, but the mount ends up on its Tailscale
         address (in `mount_single_machine_root`, SFTP on the LAN address failed and the Tailscale candidate
@@ -518,7 +480,6 @@ class WatcherCounterexampleTests(unittest.TestCase):
             steps = run(w, ["tick"] * 10)
             self.assertEqual(fx_of(steps, "unmount", "pc"), [], "healthy mounts were torn down again and again")
 
-    @unittest.expectedFailure
     def test_W6_two_unreachable_ticks_wipe_a_ten_minute_backoff(self) -> None:
         """Invariant I4. Trace: mount fails with permission_denied (retry promised in 600 s) -> the machine
         misses two probes (they need not be consecutive) -> it answers again.
@@ -533,7 +494,6 @@ class WatcherCounterexampleTests(unittest.TestCase):
             steps = run(w, ["flip:pc", "tick", "flip:pc"])
             self.assertEqual(fx_of(steps, "mount", "pc"), [], "mount attempted 588 s before the promised retry")
 
-    @unittest.expectedFailure
     def test_W7_stale_mount_found_on_wake_is_forgotten_when_the_lock_is_busy(self) -> None:
         """Invariant L6. Trace: pc mounted, its mounts go stale during sleep -> wake tick: the health probe
         says unresponsive, but another process holds `mount-all.lock` at that moment.
@@ -544,12 +504,18 @@ class WatcherCounterexampleTests(unittest.TestCase):
         Fix: remember "needs repair" in the machine state until a repair succeeds."""
         with world(S.make_pc) as w:
             w.premount("pc")
-            run(w, ["tick", "stale:pc", "lock", "wake", "lock"])
+            run(w, ["tick", "stale:pc", "lock", "wake"])
             self.assertIn("pc", w.stale)
-            steps = run(w, ["tick"] * 10 + ["t60", "t700"])
+            steps = run(w, ["lock"] + ["tick"] * 10 + ["t60", "t700"])
             self.assertNotEqual(fx_of(steps, "mount", "pc"), [], "the stale mount was never repaired")
+            self.assertNotIn("pc", w.stale)
+            # ...and while it waited for the lock it was not health-probed again on every tick
+            with world(S.make_pc) as w2:
+                w2.premount("pc")
+                run(w2, ["tick", "stale:pc", "lock", "wake"])
+                waiting = run(w2, ["tick"] * 10)
+                self.assertEqual(fx_of(waiting, "health", "pc"), [], "known-broken mount probed again while waiting")
 
-    @unittest.expectedFailure
     def test_W8_drives_that_come_up_late_are_never_mounted(self) -> None:
         """Invariant L7. Trace: pc reconnects with only C: mountable (D: still spinning up, WSL not started);
         the three follow-ups at +15 s, +45 s and +105 s still find only C:; afterwards D: and WSL are fine.
@@ -562,7 +528,6 @@ class WatcherCounterexampleTests(unittest.TestCase):
             run(w, ["tick"] * 5 + ["t700", "t700"])
             self.assertEqual(w.mounted["pc"], {"C", "D", "Y"}, "missing drives were never retried")
 
-    @unittest.expectedFailure
     def test_W9_single_drive_eject_leaves_its_daemon_running(self) -> None:
         """Invariant L9. Trace: pc mounted -> user ejects only the WSL drive in Finder.
         Nothing compares daemon records with the mount table per drive, so the `rclone serve nfs` process
@@ -575,7 +540,6 @@ class WatcherCounterexampleTests(unittest.TestCase):
             self.assertEqual(w.mounted["pc"], {"C", "D"})
             self.assertNotIn("pc-Y", w._disk_metas, "daemon of the ejected drive is still recorded as running")
 
-    @unittest.expectedFailure
     def test_W10_stale_fail_count_port_probes_a_mounted_vpn_host(self) -> None:
         """Invariant I7b. Trace: watcher starts with hawk mounted but the VPN down (one missed probe) -> user
         unmounts hawk -> VPN up, auto-mount fails -> user mounts hawk by hand.
@@ -589,7 +553,6 @@ class WatcherCounterexampleTests(unittest.TestCase):
             steps = run(w, ["handmount:hawk"])
             self.assertEqual(fx_of(steps, "probe", "hawk"), [], "mounted VPN host was port-probed")
 
-    @unittest.expectedFailure
     def test_W11_one_raising_mount_attempt_aborts_the_tick_and_starves_later_machines(self) -> None:
         """Invariant I9. Trace: two LAN machines, both unmounted and reachable; mounting the first raises
         (e.g. ENOSPC while writing the rclone log / daemon record, or the rclone binary vanishing during an
@@ -604,6 +567,31 @@ class WatcherCounterexampleTests(unittest.TestCase):
             results = [w.step("tick") for _ in range(3)]
             self.assertEqual([v for _res, viol in results for v in viol if v.inv == "I9"], [])
             self.assertEqual(w.mounted["spark01"], {"Home"}, "machine after the failing one was never mounted")
+
+
+    def test_W12_repair_that_cannot_detach_wedged_mounts_backs_off_instead_of_looping(self) -> None:
+        """Found while fixing W4/W7. Trace: force-unmounts start failing (wedged NFS) -> a daemon dies.
+        The repair could not detach anything, yet its remount "succeeded" (stacked on top), reset the backoff,
+        and the next tick saw the same dead daemon: unmount + discovery + mount every 4 s forever.
+        Now a repair that leaves mounts attached is a failed repair with the normal backoff."""
+        for first in ([], ["mode:ok_ts"]):
+            with world(S.make_pc) as w:
+                run(w, first + ["tick", "wedge", "die:pc"])
+                steps = run(w, ["tick"] * 15)  # the next minute
+                self.assertLessEqual(len(fx_of(steps, "mount", "pc")), 2, first)
+                self.assertLessEqual(len(fx_of(steps, "unmount", "pc")), 3 * 3, first)
+
+    def test_W13_hold_never_outlives_a_vpn_session_even_while_the_mount_lock_is_busy(self) -> None:
+        """Found while fixing W1/W3. Trace: hawk mounted over the VPN -> another process holds the mount lock
+        -> user ejects hawk -> VPN drops -> VPN and lock come back. The hold from the eject was only cleared on
+        the "no mounts and no daemon records" path, which the busy lock prevented, so the new VPN session
+        never auto-connected."""
+        with world(S.make_hawk) as w:
+            w.premount("hawk")
+            w.vpn = True
+            run(w, ["lock", "eject:hawk", "vpn"])
+            run(w, ["vpn", "lock"] + ["tick"] * 10 + ["t60", "t700"])
+            self.assertEqual(w.mounted["hawk"], {"Home"}, "hawk never auto-connected in the new VPN session")
 
 
 if __name__ == "__main__":

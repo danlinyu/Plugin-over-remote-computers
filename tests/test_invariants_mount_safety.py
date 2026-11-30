@@ -2,7 +2,7 @@
 handle-cache deletion, cache cleanup and lock discipline. Exhaustive over small finite domains.
 
 Everything runs inside a temp dir with a fake home; real `subprocess`, sockets and signals are replaced.
-Counterexamples on current code are pinned as `expectedFailure` tests (ids M1..M5).
+Counterexamples found on 2026-11-30 (ids M1..M5) are fixed; their tests now guard against regressions.
 
 Underscore-prefixed `remote_fleet.mac_integration` names used directly: `_teardown_mount_and_daemon`,
 `_safe_kill_rclone_daemon_pid`, `_reset_nfs_handle_cache`, `_remove_tree_in_background`
@@ -148,7 +148,6 @@ class UnmountMachineMountsTests(unittest.TestCase):
             res = mi.unmount_machine_mounts("pc", w.container["pc"])
             self.assertEqual((res["ok"], res["unmounted"], res["stopped_daemons"], w.fx), (True, [], 0, []))
 
-    @unittest.expectedFailure
     def test_M1_detach_never_stats_a_mount_point_that_refused_to_unmount(self) -> None:
         """Invariant: nothing on the watcher's thread calls stat/lstat on a mount point that is still attached
         (`safe_lexical_resolve` and `is_mounted` exist precisely so that a wedged NFS mount cannot block it).
@@ -175,7 +174,6 @@ class TeardownTests(unittest.TestCase):
             self.assertFalse(w.fx[1][3], "daemon killed while its mount was attached")
             self.assertFalse((w.daemons / "spark01-Home.json").exists())
 
-    @unittest.expectedFailure
     def test_M2_teardown_never_kills_the_daemon_of_a_mount_that_refused_to_unmount(self) -> None:
         """Invariant I1 ("Unmount FIRST ... never kill before unmount!", as the docstring says).
         Counterexample: `unmount_sshfs` fails (wedged mount) -> `_teardown_mount_and_daemon` kills the rclone
@@ -242,7 +240,6 @@ class SafeKillTests(unittest.TestCase):
             for ps in outcomes:
                 self.assertEqual(self._kill(pid, ps), [])
 
-    @unittest.expectedFailure
     def test_M3_never_signals_a_pid_it_could_not_verify(self) -> None:
         """Invariant: SIGTERM only goes to a pid that `ps` positively identified as `rclone ... serve nfs`
         (the docstring promises "we never send SIGTERM to a non-rclone process").
@@ -365,7 +362,6 @@ class NfsHandleCacheTests(unittest.TestCase):
                     self.assertEqual(after, expected)
                     restore()
 
-    @unittest.expectedFailure
     def test_M4_background_delete_helper_refuses_paths_that_are_not_cache_trash(self) -> None:
         """Hardening invariant: `_remove_tree_in_background` can never delete anything but a `.trash-*` entry
         directly inside an `nfs-handles` directory.
@@ -495,7 +491,6 @@ class CacheCleanupTests(unittest.TestCase):
 
 
 class LockDisciplineOutsideTheWatcherTests(unittest.TestCase):
-    @unittest.expectedFailure
     def test_M5_fleet_clean_holds_the_mount_lock_while_deleting_caches(self) -> None:
         """Invariant I6 outside the watcher. `reconcile_mounts_once` takes `mount-all.lock` around
         `cleanup_remote_fleet_cache()` because (its own comment) cleanup "deletes caches of non-live mounts

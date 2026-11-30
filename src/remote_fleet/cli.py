@@ -34,6 +34,7 @@ from remote_fleet.bootstrap import run_bootstrap
 from remote_fleet.gui_picker import gui_pick_machine_and_folder
 from remote_fleet.installer import install_all_harnesses
 from remote_fleet.mac_integration import (
+    _try_acquire_mount_lock,
     cleanup_remote_fleet_cache,
     discover_windows_wsl_targets,
     install_macos_launch_agent,
@@ -963,7 +964,9 @@ def _fmt_bytes(num_bytes: int) -> str:
 
 
 def cmd_clean(args: argparse.Namespace) -> int:
-    summary = cleanup_remote_fleet_cache(dry_run=bool(args.dry_run))
+    # Hold `mount-all.lock`: never delete the caches of a mount the watcher or `fleet mount-all` is starting.
+    with _try_acquire_mount_lock(blocking=True):
+        summary = cleanup_remote_fleet_cache(dry_run=bool(args.dry_run))
     if args.json:
         print(json.dumps(summary, indent=2))
         return 0

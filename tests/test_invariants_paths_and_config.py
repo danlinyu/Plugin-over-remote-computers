@@ -157,7 +157,6 @@ class MountPathTests(unittest.TestCase):
         ])
         self.assertEqual(parse_macos_mount_output("garbage\n\nno parens on /x\n"), {})
 
-    @unittest.expectedFailure
     def test_P1_mount_table_parser_with_a_device_name_containing_on(self) -> None:
         """Invariant: every `/sbin/mount` line parses to its real mount point.
         Counterexample: the DEVICE contains ' on ' (an SMB share called "Photos on NAS"):
@@ -354,7 +353,6 @@ class ConfigRoundTripTests(unittest.TestCase):
             for missing in ("", "m", "m0", "machine", "lan", "nobody.local", "ts"):
                 self.assertIsNone(fleet.get_machine(missing), missing)
 
-    @unittest.expectedFailure
     def test_C1_an_exact_machine_id_wins_over_another_machines_alias(self) -> None:
         """Invariant: `get_machine(m.id) is m` for every configured machine.
         Counterexample: an earlier-listed machine carries the id of a later one as an alias (old hostname
