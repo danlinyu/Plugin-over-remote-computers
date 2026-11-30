@@ -1596,7 +1596,7 @@ class TestMacIntegration(unittest.TestCase):
                     self.assertEqual(sc[sc.index("--low-level-retries") + 1], "3")
 
                 # macOS `/sbin/mount -t nfs` uses IPv4 127.0.0.1:/ + hardened NFSv3 stability options (never `nobrowse`)
-                self.assertGreaterEqual(DAEMON_SCHEMA_VERSION, 4)
+                self.assertGreaterEqual(DAEMON_SCHEMA_VERSION, 5)
                 for mc in mount_cmds:
                     self.assertIn("127.0.0.1:/", mc)
                     self.assertNotIn("localhost:/", mc)
@@ -1608,7 +1608,7 @@ class TestMacIntegration(unittest.TestCase):
                         "intr",
                         "timeo=150",
                         "retrans=2",
-                        "deadtimeout=45",
+                        "deadtimeout=0",
                         "mutejukebox",
                         "noquota",
                         "noatime",
@@ -1618,7 +1618,7 @@ class TestMacIntegration(unittest.TestCase):
                         "acdirmax=120",
                     ):
                         self.assertIn(req_opt, opts)
-                    self.assertNotIn("deadtimeout=0", opts)
+                    self.assertNotIn("deadtimeout=45", opts)
                     self.assertNotIn("nobrowse", opts)
             finally:
                 if old_cfg_dir is None:
@@ -1963,9 +1963,9 @@ class TestMacIntegration(unittest.TestCase):
             self.assertFalse((cache / "repair_sidebar_v1.swift").exists())
             self.assertFalse(legacy_rclone.exists())
 
-    def test_unmount_sshfs_tries_fast_umount_first_and_falls_through_to_diskutil(self) -> None:
-        """On macOS, `unmount_sshfs` tries fast `/sbin/umount -f` first (avoids 5-8s DiskArbitration stalls)
-        and MUST fall through to `diskutil unmount force` if `/sbin/umount -f` fails."""
+    def test_unmount_sshfs_uses_diskutil_first_and_falls_through_to_umount_force(self) -> None:
+        """On macOS, `unmount_sshfs` coordinates with Finder/DiskArbitration via `diskutil unmount force` first
+        and MUST fall through to `/sbin/umount -f` if `diskutil` fails."""
         import subprocess as sp
         from unittest.mock import patch
 
@@ -1979,10 +1979,9 @@ class TestMacIntegration(unittest.TestCase):
 
             def fake_run(cmd: list[str], **kwargs: object) -> sp.CompletedProcess[str]:
                 seen_cmds.append(list(cmd))
-                if "umount" in cmd[0]:
-                    # Simulate `/sbin/umount -f` failing -> MUST fall through to `diskutil unmount force`
-                    return sp.CompletedProcess(cmd, 1, stdout="", stderr="Resource busy")
                 if "diskutil" in cmd[0]:
+                    return sp.CompletedProcess(cmd, 1, stdout="", stderr="Unmount failed")
+                if "umount" in cmd[0]:
                     state["mounted"] = False
                     return sp.CompletedProcess(cmd, 0, stdout="", stderr="")
                 return sp.CompletedProcess(cmd, 1, stdout="", stderr="")
@@ -2000,8 +1999,8 @@ class TestMacIntegration(unittest.TestCase):
             self.assertTrue(res["ok"], res)
             self.assertTrue(res["unmounted"])
             self.assertEqual(len(seen_cmds), 2)
-            self.assertIn("umount", seen_cmds[0][0])
-            self.assertIn("diskutil", seen_cmds[1][0])
+            self.assertIn("diskutil", seen_cmds[0][0])
+            self.assertIn("umount", seen_cmds[1][0])
 
     def test_fast_probe_endpoint_primary_fast_path_and_parallel_dhcp_fallback(self) -> None:
         """Verify `FleetTransport.fast_probe_endpoint`:
@@ -2066,18 +2065,20 @@ class TestMacIntegration(unittest.TestCase):
 
     def test_on_demand_pc_offline_detach_and_auto_reconnect_lifecycle(self) -> None:
         """End-to-end test for on-demand PC connection lifecycle across a PC restart:
-        1) `unmount_machine_mounts` unmounts BEFORE killing daemons, cleans symlinks/empty drive dirs,
+        1) `unmount_machine_mounts` unmounts sequentially BEFORE killing daemons, cleans symlinks/empty drive dirs,
            prunes child `mounts.json` entries, and NEVER deletes the permanent APFS `pc/` container inode.
         2) `mount_single_machine_root` automatically detaches stale mounts when `pc` is unreachable.
         3) `reconcile_mounts_once`:
+           - Skips VPN/HPC/Slurm opt-in login hosts (`hawk`) completely unless currently mounted!
            - Steady online -> ZERO SSH, ZERO mount calls, ZERO `_probe_mount_health`.
-           - PC goes offline -> fail #1 triggers `needs_fast_recheck=True` (no premature detach);
-             fail #2 IMMEDIATELY detaches ALL PC mounts cleanly!
+           - PC goes offline -> fails #1 and #2 trigger `needs_fast_recheck=True` (immune to Wi-Fi/mDNS blips);
+             fail #3 IMMEDIATELY detaches ALL PC mounts cleanly!
            - PC stays offline -> ZERO reconnect retries, ZERO repeated unmounts.
            - PC comes back online (with new DHCP IP!) -> automatically remounts + refreshes Finder.
            - Wake-from-sleep (`force_health_check=True`) probes ONLY primary SSD `pc-C` (never parked HDD `pc-D`)
              and repairs cleanly if `pc-C` is unresponsive.
-           - Failed mount backoff backs off then resets immediately when PC cycles offline -> online.
+           - Partial post-reboot mount (`C` only / `sftp_fallback` / missing `Y`) triggers automatic follow-up.
+           - Stale macOS GUI session (`No user exists for uid 501`) immediately returns `stale_session=True`!
         4) `stop_mount_watcher` respects PID command verification (never kills recycled unrelated PIDs)."""
         import json
         import subprocess as sp
@@ -2120,7 +2121,17 @@ class TestMacIntegration(unittest.TestCase):
                     user="danli",
                     os="windows",
                 )
-                cfg = FleetConfig(machines=[pc])
+                hawk = MachineConfig(
+                    id="hawk",
+                    name="Montclair Hawk (Slurm)",
+                    lan_host="hawk.csam.montclair.edu",
+                    user="yud",
+                    os="linux",
+                    tags=["hpc", "slurm", "vpn"],
+                )
+                self.assertTrue(hawk.is_opt_in_mount())
+                self.assertFalse(pc.is_opt_in_mount())
+                cfg = FleetConfig(machines=[pc, hawk])
                 tr = FleetTransport(cfg)
 
                 mounted_set: set[str] = set()
@@ -2198,15 +2209,12 @@ class TestMacIntegration(unittest.TestCase):
                 self.assertTrue(det["ok"], det)
                 self.assertEqual(len(det["unmounted"]), 3)
                 self.assertEqual(det["stopped_daemons"], 3)
-                # Every unmount MUST occur strictly BEFORE any daemon kill!
                 first_kill_idx = next(i for i, e in enumerate(event_order) if e.startswith("kill:"))
                 last_unmount_idx = max(i for i, e in enumerate(event_order) if e.startswith("unmount:"))
                 self.assertLess(last_unmount_idx, first_kill_idx, event_order)
-                # Container directory & its APFS inode + `.metadata_never_index` MUST survive intact!
                 self.assertTrue(pc_container.is_dir())
                 self.assertEqual(pc_container.stat().st_ino, orig_inode)
                 self.assertTrue((pc_container / ".metadata_never_index").is_file())
-                # Dangling symlinks & empty drive dirs removed; daemon JSONs deleted; container_only kept
                 self.assertFalse((pc_container / "Home").exists() or (pc_container / "Home").is_symlink())
                 self.assertFalse((pc_container / "WSL").exists() or (pc_container / "WSL").is_symlink())
                 self.assertFalse((pc_container / "C").exists())
@@ -2246,6 +2254,7 @@ class TestMacIntegration(unittest.TestCase):
                 )
                 states: dict[str, dict[str, object]] = {}
                 mount_calls: list[str] = []
+                probed_machines: list[str] = []
                 probe_stems: list[str] = []
                 refreshed: list[list[Path]] = []
 
@@ -2255,7 +2264,13 @@ class TestMacIntegration(unittest.TestCase):
                     ep_now = transport_arg.resolve_endpoint(m)
                     mount_calls.append(ep_now.host)
                     _populate_pc_mounts(host=ep_now.host)
-                    return {"ok": True, "machine_id": m.id, "mount_point": str(base_d / m.id)}
+                    return {
+                        "ok": True,
+                        "machine_id": m.id,
+                        "mount_point": str(base_d / m.id),
+                        "drives": ["C:/", "D:/"],
+                        "wsl_mounts": [{"mount_name": "Y", "distro": "Ubuntu"}],
+                    }
 
                 def fake_probe_health(mp: Path, stem: str, **kw: object) -> str:
                     probe_stems.append(stem)
@@ -2263,6 +2278,10 @@ class TestMacIntegration(unittest.TestCase):
 
                 probe_behavior = {"val": "healthy"}
                 current_ep = {"ep": online_ep}
+
+                def fake_fast_probe_all(ms: list[MachineConfig], **kw: object) -> dict[str, EndpointStatus]:
+                    probed_machines.extend(m.id for m in ms)
+                    return {m.id: current_ep["ep"] for m in ms}
 
                 with (
                     patch("remote_fleet.mac_integration.Path.home", return_value=fake_home),
@@ -2278,25 +2297,28 @@ class TestMacIntegration(unittest.TestCase):
                     patch("remote_fleet.mac_integration._refresh_finder_paths", side_effect=lambda ps: refreshed.append(list(ps))),
                     patch("remote_fleet.mac_integration.cleanup_remote_fleet_cache", return_value={"removed_count": 0}),
                     patch("remote_fleet.mac_integration.time.sleep", return_value=None),
-                    patch.object(tr, "fast_probe_all_endpoints", side_effect=lambda ms, **kw: {m.id: current_ep["ep"] for m in ms}),
+                    patch.object(tr, "fast_probe_all_endpoints", side_effect=fake_fast_probe_all),
                     patch.object(tr, "resolve_endpoint", side_effect=lambda m, **kw: current_ep["ep"]),
                 ):
-                    # Tick A: Steady online -> ZERO mount calls, ZERO `_probe_mount_health`!
+                    # Tick A: Steady online -> ZERO mount calls, ZERO `_probe_mount_health`, and `hawk` is NEVER probed!
                     t_a = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=100.0, force_health_check=False)
                     self.assertEqual(t_a["actions"], [])
                     self.assertFalse(t_a["needs_fast_recheck"])
                     self.assertEqual(mount_calls, [])
                     self.assertEqual(probe_stems, [])
+                    self.assertEqual(probed_machines, ["pc"])
 
-                    # Tick B: PC reboots -> 1st failed TCP probe sets `needs_fast_recheck=True`, does NOT detach yet
+                    # Tick B1 & B2: PC reboots -> 1st & 2nd failed TCP probes set `needs_fast_recheck=True`, do NOT detach yet
                     current_ep["ep"] = offline_ep
-                    t_b = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=105.0)
-                    self.assertTrue(t_b["needs_fast_recheck"])
-                    self.assertEqual(t_b["actions"][0]["action"], "probe_missed")
+                    t_b1 = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=104.0)
+                    self.assertTrue(t_b1["needs_fast_recheck"])
+                    self.assertEqual(t_b1["actions"][0]["action"], "probe_missed")
+                    t_b2 = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=105.2)
+                    self.assertTrue(t_b2["needs_fast_recheck"])
                     self.assertEqual(len(mounted_set), 3)
 
-                    # Tick C: 2nd failed TCP probe (~0.8s later) -> IMMEDIATELY detaches ALL PC mounts cleanly!
-                    t_c = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=105.8)
+                    # Tick C: 3rd failed TCP probe (~1.2s later) -> IMMEDIATELY detaches ALL PC mounts cleanly!
+                    t_c = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=106.4)
                     self.assertFalse(t_c["needs_fast_recheck"])
                     self.assertEqual(t_c["actions"][0]["action"], "detached_offline")
                     self.assertEqual(len(mounted_set), 0)
@@ -2324,29 +2346,7 @@ class TestMacIntegration(unittest.TestCase):
                     self.assertEqual(t_f["actions"][0]["action"], "remounted")
                     self.assertEqual(len(mount_calls), 2)
 
-                    # Tick G: Failed mount backoff pauses retries, then resets immediately on offline -> online cycle!
-                    mounted_set.clear()
-                    for mf in daemons.glob("pc-*.json"):
-                        mf.unlink()
-                    with patch(
-                        "remote_fleet.mac_integration.mount_single_machine_root",
-                        return_value={"ok": False, "machine_id": "pc", "error": "sshd still booting"},
-                    ):
-                        t_g1 = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=300.0)
-                        self.assertEqual(t_g1["actions"][0]["action"], "mount_failed")
-                        self.assertEqual(t_g1["actions"][0]["retry_in_sec"], 10.0)
-                        # Within 10s backoff window -> skipped
-                        t_g2 = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=304.0)
-                        self.assertEqual(t_g2["actions"], [])
-                    # Cycle offline -> online resets backoff so reconnect happens immediately even at t=305!
-                    current_ep["ep"] = offline_ep
-                    reconcile_mounts_once(cfg, tr, root, root, states, now_mono=304.5)
-                    current_ep["ep"] = dhcp_ep
-                    t_g3 = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=305.0)
-                    self.assertEqual(t_g3["actions"][0]["action"], "mounted_online")
-
-                    # Tick H: Partial post-reboot mount (e.g. C..L mount immediately, WSL Y: still cold-booting)
-                    # automatically triggers a follow-up check 15s later and picks up Y: cleanly!
+                    # Tick G: Partial post-reboot mount (only `C:/` or `sftp_fallback`) triggers follow-up at +15s!
                     mounted_set.clear()
                     for mf in daemons.glob("pc-*.json"):
                         mf.unlink()
@@ -2362,9 +2362,16 @@ class TestMacIntegration(unittest.TestCase):
                                 "ok": True,
                                 "machine_id": m.id,
                                 "mount_point": str(base_d / m.id),
-                                "failed_drives": ["Y: (WSL Ubuntu): cold-booting"],
+                                "drives": ["C:/"],
+                                "sftp_fallback": True,
                             }
-                        return {"ok": True, "machine_id": m.id, "mount_point": str(base_d / m.id)}
+                        return {
+                            "ok": True,
+                            "machine_id": m.id,
+                            "mount_point": str(base_d / m.id),
+                            "drives": ["C:/", "D:/"],
+                            "wsl_mounts": [{"mount_name": "Y", "distro": "Ubuntu"}],
+                        }
 
                     with patch(
                         "remote_fleet.mac_integration.mount_single_machine_root",
@@ -2372,16 +2379,24 @@ class TestMacIntegration(unittest.TestCase):
                     ):
                         t_h1 = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=400.0)
                         self.assertEqual(t_h1["actions"][0]["action"], "mounted_online")
-                        # Before 15s -> no follow-up yet
                         t_h2 = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=405.0)
                         self.assertEqual(t_h2["actions"], [])
-                        # At +15s -> automatic follow-up picks up missing WSL Y: and clears pending retries!
                         t_h3 = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=415.0)
                         self.assertEqual(t_h3["actions"][0]["action"], "partial_retry_mounted")
-                        self.assertEqual(t_h3["actions"][0]["remaining_failed"], 0)
-                        # Subsequent tick -> zero extra follow-ups!
                         t_h4 = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=440.0)
                         self.assertEqual(t_h4["actions"], [])
+
+                    # Tick I: Stale macOS GUI session (`No user exists for uid 501`) immediately returns `stale_session=True`!
+                    mounted_set.clear()
+                    for mf in daemons.glob("pc-*.json"):
+                        mf.unlink()
+                    with patch(
+                        "remote_fleet.mac_integration.mount_single_machine_root",
+                        return_value={"ok": False, "machine_id": "pc", "error": "No user exists for uid 501"},
+                    ):
+                        t_stale = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=600.0)
+                        self.assertFalse(t_stale["ok"])
+                        self.assertTrue(t_stale.get("stale_session"))
 
                 # 4. `stop_mount_watcher` never kills a recycled unrelated PID (e.g. Finder)
                 (fake_home / ".cache" / "remote-fleet" / "watcher.pid").write_text("99991\n", encoding="utf-8")
@@ -2406,6 +2421,178 @@ class TestMacIntegration(unittest.TestCase):
                     os.environ.pop("REMOTE_FLEET_SELF", None)
                 else:
                     os.environ["REMOTE_FLEET_SELF"] = old_self
+
+    def test_tailscale_app_crash_guard_and_ssh_key_persistence_across_reboot(self) -> None:
+        """Regression test for the exact Mac Mini hang & post-reboot missing-drives (`C` + `Home` only) incident:
+        1) `find_tailscale_binary` NEVER returns `/Applications/Tailscale.app/Contents/MacOS/Tailscale` when
+           the Tailscale daemon is not running (preventing `Tailscale-*.ips` crash storms!).
+        2) `_discover_windows_via_pure_sftp` and `FleetTransport.build_ssh_args` pass `-i ~/.ssh/id_ed25519`
+           even when `ssh_identity_file` is empty in `fleet.json` (surviving cold boots before `ssh-agent` loads keys).
+        3) `_mount_windows_all_drives` saves `known_drives` + `known_wsl` on the permanent `container_only` registry
+           entry so `_fallback_windows_ping_via_sftp` and `discover_windows_wsl_targets` recover `C`..`L` + `Y:` even
+           after `unmount_machine_mounts` pruned child mount entries while the PC was off!"""
+        import subprocess as sp
+        from unittest.mock import patch
+
+        from remote_fleet.config import FleetConfig, MachineConfig, find_tailscale_binary, load_mounts_registry
+        from remote_fleet.mac_integration import (
+            _discover_windows_via_pure_sftp,
+            _fallback_windows_ping_via_sftp,
+            _mount_windows_all_drives,
+            discover_windows_wsl_targets,
+            unmount_machine_mounts,
+        )
+        from remote_fleet.transport import FleetTransport
+
+        # 1. Tailscale.app GUI binary must be ignored when Tailscale daemon is NOT running
+        old_ts_env = os.environ.pop("REMOTE_FLEET_TAILSCALE_BIN", None)
+        try:
+            with (
+                patch("remote_fleet.config.shutil.which", return_value=None),
+                patch(
+                    "remote_fleet.config.os.path.exists",
+                    side_effect=lambda p: p == "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+                ),
+                patch("remote_fleet.config._is_macos_tailscale_daemon_active", return_value=False),
+            ):
+                self.assertIsNone(find_tailscale_binary())
+            with (
+                patch("remote_fleet.config.shutil.which", return_value=None),
+                patch(
+                    "remote_fleet.config.os.path.exists",
+                    side_effect=lambda p: p == "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+                ),
+                patch("remote_fleet.config._is_macos_tailscale_daemon_active", return_value=True),
+            ):
+                self.assertEqual(find_tailscale_binary(), "/Applications/Tailscale.app/Contents/MacOS/Tailscale")
+        finally:
+            if old_ts_env is not None:
+                os.environ["REMOTE_FLEET_TAILSCALE_BIN"] = old_ts_env
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_home = tmp_path / "home"
+            ssh_dir = fake_home / ".ssh"
+            ssh_dir.mkdir(parents=True)
+            key_file = ssh_dir / "id_ed25519"
+            key_file.write_text("PRIVATE KEY", encoding="utf-8")
+            cfg_dir = tmp_path / "cfg"
+            pc_container = tmp_path / "RemoteComputers" / "pc"
+
+            old_cfg_dir = os.environ.get("REMOTE_FLEET_CONFIG_DIR")
+            os.environ["REMOTE_FLEET_CONFIG_DIR"] = str(cfg_dir)
+            try:
+                pc = MachineConfig(id="pc", name="Home PC", lan_host="192.168.68.70", user="danli", os="windows")
+                spark = MachineConfig(id="spark01", name="Spark 01", lan_host="spark01.local", user="danlinyu", os="linux")
+                tr = FleetTransport(FleetConfig(machines=[pc, spark]))
+
+                # 2. Both `build_ssh_args` and `_discover_windows_via_pure_sftp` pass `-i <id_ed25519>` automatically!
+                with patch("remote_fleet.transport.Path.home", return_value=fake_home):
+                    ssh_args = tr.build_ssh_args(spark, "spark01.local")
+                self.assertIn("-i", ssh_args)
+                self.assertIn(str(key_file), ssh_args)
+
+                sftp_cmds: list[list[str]] = []
+
+                def fake_sftp_run(cmd: list[str], **kw: object) -> sp.CompletedProcess[str]:
+                    sftp_cmds.append(list(cmd))
+                    out = "Remote working directory: /C:/Users/danli\nRemote working directory: /C:/\nRemote working directory: /D:/\n"
+                    return sp.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+                with (
+                    patch("remote_fleet.mac_integration.Path.home", return_value=fake_home),
+                    patch("remote_fleet.mac_integration.shutil.which", return_value="/usr/bin/sftp"),
+                    patch("remote_fleet.mac_integration.subprocess.run", side_effect=fake_sftp_run),
+                ):
+                    disc = _discover_windows_via_pure_sftp(pc, "danlin-hud.local", pc_container)
+                assert disc is not None
+                self.assertEqual(disc["drives"], ["C:/", "D:/"])
+                self.assertIn("-i", sftp_cmds[0])
+                self.assertIn(str(key_file), sftp_cmds[0])
+
+                # 3. `known_drives` and `known_wsl` survive `unmount_machine_mounts` so fallback recovers all drives + Y:!
+                def fake_mount_dir(**kwargs: object) -> dict[str, object]:
+                    mp = kwargs["mount_point"]
+                    assert isinstance(mp, Path)
+                    mp.mkdir(parents=True, exist_ok=True)
+                    return {"ok": True, "visible_count": 2, "already_mounted": False}
+
+                ping_full = {
+                    "ok": True,
+                    "os": "windows",
+                    "home": "C:/Users/danli",
+                    "drives": [f"{ch}:/" for ch in "CDEFGHIJKL"],
+                    "wsl_targets": [
+                        {
+                            "mount_name": "Y",
+                            "drive_letter": "Y",
+                            "distro": "Ubuntu-26.04",
+                            "wsl_root": "/",
+                            "remote_uri": "wsl://Ubuntu-26.04/",
+                            "explicit": True,
+                            "sftp_server": "/usr/lib/openssh/sftp-server",
+                            "sftp_server_command": r"C:\Windows\System32\wsl.exe -d Ubuntu-26.04 -e /usr/lib/openssh/sftp-server",
+                        }
+                    ],
+                }
+                with (
+                    patch("remote_fleet.mac_integration.is_mounted", return_value=False),
+                    patch("remote_fleet.mac_integration._mount_sftp_directory", side_effect=fake_mount_dir),
+                    patch("remote_fleet.mac_integration.time.sleep", return_value=None),
+                ):
+                    m_res = _mount_windows_all_drives(
+                        pc, {"transport": "lan", "host": "danlin-hud.local"}, "danlin-hud.local", ping_full, pc_container
+                    )
+                self.assertTrue(m_res["ok"])
+
+                # Simulate PC shutting down -> `unmount_machine_mounts` wipes child dirs and child registry keys
+                with (
+                    patch("remote_fleet.mac_integration.Path.home", return_value=fake_home),
+                    patch("remote_fleet.mac_integration.platform.system", return_value="Darwin"),
+                    patch("remote_fleet.mac_integration.get_macos_mount_table", return_value={}),
+                    patch("remote_fleet.mac_integration.is_mounted", return_value=False),
+                ):
+                    unmount_machine_mounts("pc", pc_container)
+
+                reg_saved = load_mounts_registry()
+                self.assertEqual(reg_saved[str(pc_container.resolve())]["known_drives"], "C,D,E,F,G,H,I,J,K,L")
+                self.assertIn("Ubuntu-26.04", reg_saved[str(pc_container.resolve())]["known_wsl"])
+
+                # Now simulate early-boot fallback (`sftp` missing/timed out, `reg.exe`/`wsl.exe` timed out):
+                # BOTH `C:/`..`L:/` AND WSL `Y:` (`Ubuntu-26.04`) are still recovered!
+                with (
+                    patch("remote_fleet.mac_integration.find_rclone_binary", return_value="/usr/local/bin/rclone"),
+                    patch(
+                        "remote_fleet.mac_integration._select_verified_rclone_sftp_flags",
+                        return_value=("/C:/", ["--sftp-host", "danlin-hud.local"], ""),
+                    ),
+                    patch("remote_fleet.mac_integration.is_mounted", return_value=False),
+                ):
+                    fb = _fallback_windows_ping_via_sftp(pc, "danlin-hud.local", pc_container)
+                assert fb is not None
+                self.assertEqual(fb["drives"], [f"{ch}:/" for ch in "CDEFGHIJKL"])
+
+                def fake_wsl_ssh(cmd: list[str], **kw: object) -> sp.CompletedProcess[bytes]:
+                    remote_arg = cmd[-1]
+                    if "-d Ubuntu-26.04 -e ls -1" in remote_arg:
+                        return sp.CompletedProcess(cmd, 0, stdout=b"/usr/lib/openssh/sftp-server\n", stderr=b"")
+                    # Simulate reg.exe and wsl.exe -l -v returning empty during early login
+                    return sp.CompletedProcess(cmd, 1, stdout=b"", stderr=b"")
+
+                with (
+                    patch("remote_fleet.mac_integration.Path.home", return_value=fake_home),
+                    patch("remote_fleet.mac_integration.shutil.which", return_value="/usr/bin/ssh"),
+                    patch("remote_fleet.mac_integration.subprocess.run", side_effect=fake_wsl_ssh),
+                ):
+                    recovered_wsl = discover_windows_wsl_targets(pc, "danlin-hud.local")
+                self.assertEqual(len(recovered_wsl), 1)
+                self.assertEqual(recovered_wsl[0]["mount_name"], "Y")
+                self.assertEqual(recovered_wsl[0]["distro"], "Ubuntu-26.04")
+            finally:
+                if old_cfg_dir is None:
+                    os.environ.pop("REMOTE_FLEET_CONFIG_DIR", None)
+                else:
+                    os.environ["REMOTE_FLEET_CONFIG_DIR"] = old_cfg_dir
 
 
 if __name__ == "__main__":

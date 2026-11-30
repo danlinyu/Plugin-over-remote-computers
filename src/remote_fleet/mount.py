@@ -464,8 +464,8 @@ def unmount_sshfs(local_dir: Path) -> Dict[str, Any]:
     is_macos = platform.system().lower() == "darwin"
     candidates = (
         [
-            ["/sbin/umount", "-f", str(resolved)],
             ["diskutil", "unmount", "force", str(resolved)],
+            ["/sbin/umount", "-f", str(resolved)],
             ["umount", "-f", str(resolved)],
         ]
         if is_macos

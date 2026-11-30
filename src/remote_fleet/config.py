@@ -12,6 +12,7 @@ import platform
 import shutil
 import socket
 import subprocess
+import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 
@@ -37,6 +38,7 @@ class MachineConfig:
     hostnames: List[str] = field(default_factory=list)
     description: str = ""
     wsl_drives: Dict[str, str] = field(default_factory=dict)
+    opt_in_only: bool = False
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "MachineConfig":
@@ -61,6 +63,7 @@ class MachineConfig:
             hostnames=list(data.get("hostnames") or []),
             description=str(data.get("description") or "").strip(),
             wsl_drives=wsl_drives,
+            opt_in_only=bool(data.get("opt_in_only", False)),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -87,7 +90,17 @@ class MachineConfig:
             out["description"] = self.description
         if self.wsl_drives:
             out["wsl_drives"] = dict(self.wsl_drives)
+        if self.opt_in_only:
+            out["opt_in_only"] = True
         return out
+
+    def is_opt_in_mount(self) -> bool:
+        """Return True for VPN-gated or HPC/Slurm login nodes (e.g. `hawk`) that should NOT be
+        auto-probed or auto-mounted continuously in the background unless already mounted."""
+        if self.opt_in_only:
+            return True
+        low_tags = {t.strip().lower() for t in (self.tags or []) if t}
+        return bool(low_tags & {"vpn", "slurm", "hpc"})
 
 
 @dataclass
@@ -260,23 +273,55 @@ def default_home_fleet_config() -> FleetConfig:
     )
 
 
+def _is_macos_tailscale_daemon_active() -> bool:
+    """Check via lightweight process lookup whether Tailscale is actually running on macOS.
+
+    CRITICAL macOS BUG GUARD: Invoking `/Applications/Tailscale.app/Contents/MacOS/Tailscale status --json`
+    when the Mac App Store / GUI Tailscale app is NOT running launches the Cocoa app binary in CLI mode,
+    which crashes (`Tailscale-*.ips` in `~/Library/Logs/DiagnosticReports`) and hammers `ReportCrash` +
+    `opendirectoryd` + `watchdogd` if called repeatedly!
+    """
+    pgrep_bin = "/usr/bin/pgrep" if os.path.exists("/usr/bin/pgrep") else shutil.which("pgrep")
+    if pgrep_bin:
+        try:
+            proc = subprocess.run(
+                [pgrep_bin, "-x", "Tailscale|tailscaled|IPNExtension"],
+                capture_output=True,
+                timeout=1.5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True
+            proc2 = subprocess.run(
+                [pgrep_bin, "-f", "Tailscale\\.app|tailscaled|io\\.tailscale"],
+                capture_output=True,
+                timeout=1.5,
+                check=False,
+            )
+            return proc2.returncode == 0
+        except (subprocess.TimeoutExpired, OSError):
+            return False
+    return False
+
+
 def find_tailscale_binary() -> Optional[str]:
-    """Locate the `tailscale` CLI across Linux, macOS App bundle, and Windows."""
+    """Locate the `tailscale` CLI across Linux, macOS, and Windows safely."""
     override = os.environ.get("REMOTE_FLEET_TAILSCALE_BIN")
     if override and Path(override).exists():
         return override
     found = shutil.which("tailscale")
     if found:
         return found
-    candidates = [
-        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    for cli_cand in (
         "/usr/local/bin/tailscale",
         "/opt/homebrew/bin/tailscale",
         r"C:\Program Files\Tailscale\tailscale.exe",
-    ]
-    for candidate in candidates:
-        if os.path.exists(candidate):
-            return candidate
+    ):
+        if os.path.exists(cli_cand):
+            return cli_cand
+    app_bin = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+    if os.path.exists(app_bin) and _is_macos_tailscale_daemon_active():
+        return app_bin
     return None
 
 
@@ -360,10 +405,21 @@ def is_tailscale_only_host(host: str) -> bool:
     return False
 
 
-def is_local_tailscale_running(timeout_sec: float = 1.5) -> bool:
+_TAILSCALE_RUNNING_CACHE: Dict[str, Any] = {"ts": 0.0, "val": False}
+
+
+def is_local_tailscale_running(timeout_sec: float = 1.5, max_cache_age_sec: float = 30.0) -> bool:
     """Return True only if Tailscale is installed on THIS computer and `BackendState == 'Running'`."""
+    now = time.monotonic()
+    if max_cache_age_sec > 0 and not os.environ.get("REMOTE_FLEET_TAILSCALE_BIN"):
+        cached_ts = float(_TAILSCALE_RUNNING_CACHE.get("ts") or 0.0)
+        if cached_ts > 0.0 and (now - cached_ts) < max_cache_age_sec:
+            return bool(_TAILSCALE_RUNNING_CACHE.get("val"))
+
     ts_bin = find_tailscale_binary()
     if not ts_bin:
+        _TAILSCALE_RUNNING_CACHE["ts"] = now
+        _TAILSCALE_RUNNING_CACHE["val"] = False
         return False
     try:
         proc = subprocess.run(
@@ -374,10 +430,17 @@ def is_local_tailscale_running(timeout_sec: float = 1.5) -> bool:
             check=False,
         )
         if proc.returncode != 0 or not proc.stdout.strip():
+            _TAILSCALE_RUNNING_CACHE["ts"] = now
+            _TAILSCALE_RUNNING_CACHE["val"] = False
             return False
         data = json.loads(proc.stdout)
-        return str(data.get("BackendState") or "") == "Running"
+        running = str(data.get("BackendState") or "") == "Running"
+        _TAILSCALE_RUNNING_CACHE["ts"] = now
+        _TAILSCALE_RUNNING_CACHE["val"] = running
+        return running
     except Exception:
+        _TAILSCALE_RUNNING_CACHE["ts"] = now
+        _TAILSCALE_RUNNING_CACHE["val"] = False
         return False
 
 

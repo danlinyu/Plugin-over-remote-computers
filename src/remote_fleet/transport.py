@@ -1159,6 +1159,13 @@ class FleetTransport:
             args.extend(["-p", str(machine.port)])
         if machine.ssh_identity_file:
             args.extend(["-i", os.path.expanduser(machine.ssh_identity_file)])
+        elif not os.environ.get("REMOTE_FLEET_SSH_BIN"):
+            ssh_dir = Path.home() / ".ssh"
+            for key_name in ("id_ed25519", "id_ecdsa", "id_rsa"):
+                cand_key = ssh_dir / key_name
+                if cand_key.is_file():
+                    args.extend(["-i", str(cand_key)])
+                    break
         if machine.ssh_extra_args:
             args.extend(machine.ssh_extra_args)
 

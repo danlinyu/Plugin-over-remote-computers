@@ -849,6 +849,11 @@ def cmd_mount_all(args: argparse.Namespace) -> int:
     base = Path(args.dir).expanduser() if args.dir else None
     from_launchd = bool(getattr(args, "from_launchd", False))
     from_login_app = bool(getattr(args, "from_login_app", False))
+    was_watcher_running = False
+    if sys.platform == "darwin" and not from_launchd and not from_login_app and not getattr(args, "json", False):
+        # Cleanly pause/restart any running watcher so `git pull && fleet mount-all` always reloads the
+        # latest watcher code from disk (without recompiling `Remote Fleet Mount.app` or resetting TCC).
+        was_watcher_running = stop_mount_watcher()
     summary = mount_all_machines(
         cfg,
         transport,
@@ -927,13 +932,14 @@ def cmd_mount_all(args: argparse.Namespace) -> int:
             watcher_running = is_mount_watcher_running()
             if login_res.get("newly_created") or not watcher_running:
                 _trigger_login_app_first_run(str(login_res["app_path"]))
+                verb = "Reloaded" if was_watcher_running else "Started"
                 print(
-                    "  [WATCH] Started on-demand mount watcher (auto-disconnects offline machines in ~5s, "
+                    f"  [WATCH] {verb} on-demand mount watcher (auto-disconnects offline machines, "
                     "auto-reconnects when powered back on)."
                 )
             else:
                 print(
-                    "  [WATCH] On-demand mount watcher active (auto-disconnects offline machines in ~5s, "
+                    "  [WATCH] On-demand mount watcher active (auto-disconnects offline machines, "
                     "auto-reconnects when powered back on)."
                 )
             if login_res.get("newly_created"):
@@ -993,7 +999,7 @@ def cmd_watch_mounts(args: argparse.Namespace) -> int:
     base = Path(args.dir).expanduser() if args.dir else None
     from_login_app = bool(getattr(args, "from_login_app", False))
     once = bool(getattr(args, "once", False))
-    interval = float(getattr(args, "interval", 3.0) or 3.0)
+    interval = float(getattr(args, "interval", 4.0) or 4.0)
     return watch_fleet_mounts(
         base_dir=base,
         interval_sec=interval,
@@ -1243,7 +1249,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run lightweight on-demand mount watcher (auto-disconnects offline PCs, auto-reconnects when online)",
     )
     p_wm.add_argument("--dir", help="Mount root directory (default: ~/RemoteComputers)")
-    p_wm.add_argument("--interval", type=float, default=3.0, help="TCP probe interval in seconds (default: 3.0)")
+    p_wm.add_argument("--interval", type=float, default=4.0, help="TCP probe interval in seconds (default: 4.0)")
     p_wm.add_argument("--once", action="store_true", help="Run a single reconciliation tick and exit")
     p_wm.add_argument("--stop", action="store_true", help="Stop any running background mount watcher")
     p_wm.add_argument("--status", action="store_true", help="Check whether the background mount watcher is running")

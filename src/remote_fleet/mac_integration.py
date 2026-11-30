@@ -218,8 +218,9 @@ def build_rclone_sftp_ssh_command(machine: MachineConfig, host: str) -> str:
     ]
     if machine.port and machine.port != 22:
         parts.extend(["-p", str(machine.port)])
-    if machine.ssh_identity_file:
-        parts.extend(["-i", os.path.expanduser(machine.ssh_identity_file)])
+    key_path = _detect_default_ssh_key(machine)
+    if key_path:
+        parts.extend(["-i", key_path])
     target = f"{machine.user}@{host}" if machine.user else host
     parts.append(target)
     return " ".join(f'"{p}"' if " " in p else p for p in parts)
@@ -366,7 +367,11 @@ def _select_verified_rclone_sftp_flags(
 
     preflight_timeout = 15 if sftp_server_command else 10
     errors: List[str] = []
+    timeout_count = 0
+    abort_all = False
     for cand_path in raw_paths:
+        if abort_all:
+            break
         for label, flags in flag_candidates:
             cmd = [
                 rclone_bin,
@@ -378,12 +383,24 @@ def _select_verified_rclone_sftp_flags(
             ]
             try:
                 proc = subprocess.run(cmd, capture_output=True, text=True, timeout=preflight_timeout, check=False)
-            except (subprocess.TimeoutExpired, OSError) as exc:
+            except subprocess.TimeoutExpired as exc:
+                errors.append(f"{label}({cand_path or '.'}): {exc}")
+                timeout_count += 1
+                if timeout_count >= len(flag_candidates):
+                    # Connection/SFTP handshake itself is stalling — trying other path formats would waste up to 80s.
+                    abort_all = True
+                    break
+                continue
+            except OSError as exc:
                 errors.append(f"{label}({cand_path or '.'}): {exc}")
                 continue
             if proc.returncode == 0:
                 return cand_path, flags, ""
-            errors.append(f"{label}({cand_path or '.'}): {proc.stderr.strip() or proc.stdout.strip()}")
+            err_msg = (proc.stderr.strip() or proc.stdout.strip())
+            errors.append(f"{label}({cand_path or '.'}): {err_msg}")
+            if "no user exists for uid" in err_msg.lower():
+                abort_all = True
+                break
 
     return rclone_path, None, "; ".join(errors)
 
@@ -413,11 +430,11 @@ def _wait_tcp_ready(port: int, proc: subprocess.Popen[Any], timeout_sec: float =
     return False
 
 
-# Schema v4: IPv4 127.0.0.1:/ + vers=3,proto=tcp,soft,intr,timeo=150,retrans=2,deadtimeout=45,mutejukebox,
-# noquota,noatime,acreg*/acdir*, tighter `--sftp-idle-timeout 5m` (prevents stale idle TCP sockets),
-# `--vfs-cache-max-size 256M`, longer `--dir-cache-time` (prevents waking parked HDDs), Spotlight
-# `.metadata_never_index` containers, and on-demand offline auto-detach / online auto-reconnect lifecycle.
-DAEMON_SCHEMA_VERSION = 4
+# Schema v5: IPv4 127.0.0.1:/ + vers=3,proto=tcp,soft,intr,timeo=150,retrans=2,deadtimeout=0,mutejukebox,
+# noquota,noatime,acreg*/acdir*, tighter `--sftp-idle-timeout 5m`, `--vfs-cache-max-size 256M`,
+# longer `--dir-cache-time`, Spotlight `.metadata_never_index` containers, and safe user-space watcher
+# teardown (`diskutil unmount force` sequentially; `deadtimeout=0` prevents XNU kernel auto-unmount lockups!).
+DAEMON_SCHEMA_VERSION = 5
 
 
 def _probe_mount_health(
@@ -748,14 +765,14 @@ def _mount_sftp_directory(
             if _wait_tcp_ready(nfs_port, proc, timeout_sec=10.0):
                 # Hardened IPv4 TCP NFSv3 mount:
                 # - 127.0.0.1:/ + vers=3,proto=tcp avoids IPv6 ::1 / mDNS delays & v4 negotiation.
-                # - soft,intr,timeo=150,retrans=2,deadtimeout=45,mutejukebox gives 15s per RPC (enough for parked HDD
-                #   spin-up or cold WSL2 boot) while guaranteeing kernel-level auto-detach if a machine drops offline
-                #   even when no watcher is running — never stalling Finder for minutes or spamming disconnect alerts.
+                # - soft,intr,timeo=150,retrans=2,deadtimeout=0,mutejukebox gives 15s per RPC (enough for parked HDD
+                #   spin-up or cold WSL2 boot) while failing soft on dead servers and letting our user-space watcher
+                #   detach cleanly via DiskArbitration (NEVER enable kernel `deadtimeout`, which can wedge XNU VFS/Finder!).
                 # - noquota,noatime + acreg*/acdir* avoids redundant RQUOTA/atime/GETATTR RPC storms on idle mounts.
                 # - Never pass `nobrowse`: Finder/NSOpenPanel hides `nobrowse` child mountpoints inside containers.
                 nfs_opts = (
                     f"vers=3,proto=tcp,port={nfs_port},mountport={nfs_port},"
-                    "soft,intr,timeo=150,retrans=2,deadtimeout=45,mutejukebox,"
+                    "soft,intr,timeo=150,retrans=2,deadtimeout=0,mutejukebox,"
                     "nolocks,locallocks,noquota,noatime,nfc,"
                     "acregmin=5,acregmax=60,acdirmin=15,acdirmax=120,"
                     "rsize=131072,wsize=131072"
@@ -1026,11 +1043,17 @@ def _mount_windows_all_drives(
     _ensure_spotlight_never_index(container_dir)
     remote_home = str(ping.get("home") or "C:/").replace("\\", "/")
     reg = _prune_stale_registry_entries(machine.id, container_dir)
-    reg[str(container_dir)] = {
+    prev_container = reg.get(str(container_dir)) if isinstance(reg.get(str(container_dir)), dict) else {}
+    container_meta: Dict[str, str] = {
         "machine_id": machine.id,
         "remote_root": remote_home,
         "container_only": "1",
     }
+    if prev_container.get("known_drives"):
+        container_meta["known_drives"] = str(prev_container["known_drives"])
+    if prev_container.get("known_wsl"):
+        container_meta["known_wsl"] = str(prev_container["known_wsl"])
+    reg[str(container_dir)] = container_meta
     save_mounts_registry(reg)
 
     wsl_targets: List[Dict[str, Any]] = [
@@ -1307,6 +1330,35 @@ def _mount_windows_all_drives(
         for w in mounted_wsl
     ]
 
+    # Persist discovered/mounted Windows drive letters & WSL mappings on the permanent `container_only`
+    # registry entry so even if `unmount_machine_mounts` prunes child mount entries while the PC is off,
+    # fallback boot recovery still remembers every drive (`C`..`L` + `Y:`)!
+    try:
+        reg_end = load_mounts_registry()
+        c_entry = dict(reg_end.get(str(container_dir)) or container_meta)
+        if not ping.get("sftp_fallback") and len(mounted_drives) >= 1:
+            c_entry["known_drives"] = ",".join(d[0] for d in mounted_drives if d)
+        elif mounted_drives and len(mounted_drives) > len(
+            [x for x in str(c_entry.get("known_drives") or "").split(",") if x]
+        ):
+            c_entry["known_drives"] = ",".join(d[0] for d in mounted_drives if d)
+        if mounted_wsl:
+            c_entry["known_wsl"] = json.dumps(
+                [
+                    {
+                        "mount_name": w["mount_name"],
+                        "drive_letter": w["drive_letter"],
+                        "distro": w["distro"],
+                        "wsl_root": w["wsl_root"],
+                    }
+                    for w in mounted_wsl
+                ]
+            )
+        reg_end[str(container_dir)] = c_entry
+        save_mounts_registry(reg_end)
+    except Exception:
+        pass
+
     out: Dict[str, Any] = {
         "ok": True,
         "machine_id": machine.id,
@@ -1320,6 +1372,8 @@ def _mount_windows_all_drives(
         "sample_entries": flat_entries,
         "endpoint": ep_dict,
     }
+    if ping.get("sftp_fallback"):
+        out["sftp_fallback"] = True
     if mounted_wsl:
         out["wsl_mounts"] = mounted_wsl
     if wsl_shortcut_created:
@@ -1799,8 +1853,9 @@ def _discover_windows_via_pure_sftp(
         ]
         if machine.port and machine.port != 22:
             cmd.extend(["-P", str(machine.port)])
-        if machine.ssh_identity_file:
-            cmd.extend(["-i", os.path.expanduser(machine.ssh_identity_file)])
+        key_path = _detect_default_ssh_key(machine)
+        if key_path:
+            cmd.extend(["-i", key_path])
         target = f"{machine.user}@{host}" if machine.user else host
         cmd.extend(["-b", "-", target])
 
@@ -1816,7 +1871,7 @@ def _discover_windows_via_pure_sftp(
                 input=batch_input,
                 capture_output=True,
                 text=True,
-                timeout=25,
+                timeout=30,
                 check=False,
             )
             if proc.stdout:
@@ -1841,7 +1896,8 @@ def _fallback_windows_ping_via_sftp(
     container_dir: Path,
 ) -> Optional[Dict[str, Any]]:
     """Pure-SFTP fallback via `rclone lsf` (`--sftp-shell-type none`) when `/usr/bin/sftp` batch probe is unavailable:
-    verifies SFTP on `C:/` and recovers drive letters from `mounts.json` + existing `<container>/<Drive>` folders."""
+    verifies SFTP on `C:/` and recovers drive letters from `mounts.json` (`known_drives` + active entries)
+    and existing `<container>/<Drive>` folders."""
     rclone_bin = find_rclone_binary()
     if not rclone_bin:
         return None
@@ -1858,8 +1914,13 @@ def _fallback_windows_ping_via_sftp(
         if str(info.get("machine_id") or "") != machine.id:
             continue
         rroot = str(info.get("remote_root") or "").strip().replace("\\", "/")
-        if info.get("container_only") == "1" and len(rroot) > 3 and rroot[1] == ":":
-            default_home = rroot
+        if info.get("container_only") == "1":
+            if len(rroot) > 3 and rroot[1] == ":":
+                default_home = rroot
+            for saved_ch in str(info.get("known_drives") or "").split(","):
+                sc = saved_ch.strip().upper()
+                if len(sc) == 1 and sc.isalpha() and sc not in known_letters:
+                    known_letters.append(sc)
         elif len(rroot) >= 2 and rroot[0].isalpha() and rroot[1] == ":":
             letter = rroot[0].upper()
             if letter not in known_letters:
@@ -2223,6 +2284,35 @@ def discover_windows_wsl_targets(machine: MachineConfig, host: str) -> List[Dict
             }
         )
 
+    # 4. Fallback to saved `known_wsl` in `mounts.json` if early-boot `reg.exe` / `wsl.exe` transiently timed out
+    if not raw_targets:
+        try:
+            reg = load_mounts_registry()
+            for info in reg.values():
+                if str(info.get("machine_id") or "") != machine.id or info.get("container_only") != "1":
+                    continue
+                saved_wsl_raw = str(info.get("known_wsl") or "").strip()
+                if not saved_wsl_raw:
+                    continue
+                for item in json.loads(saved_wsl_raw):
+                    if not isinstance(item, dict):
+                        continue
+                    mname = str(item.get("mount_name") or "").strip()
+                    distro = str(item.get("distro") or "").strip()
+                    if not mname or not distro or mname in used_mount_names:
+                        continue
+                    used_mount_names.add(mname)
+                    raw_targets.append(
+                        {
+                            "mount_name": mname,
+                            "drive_letter": str(item.get("drive_letter") or "").strip().upper(),
+                            "distro": distro,
+                            "wsl_root": str(item.get("wsl_root") or "/") or "/",
+                        }
+                    )
+        except Exception:
+            pass
+
     if not raw_targets:
         return []
 
@@ -2393,35 +2483,20 @@ def unmount_machine_mounts(
         if mp_norm not in mounted_by_norm and is_mounted(Path(mp_str)):
             mounted_by_norm[mp_norm] = mp_str
 
-    # Group by path depth (deepest first); unmount sibling drive mounts in parallel (up to 4 at once)
-    depth_groups: Dict[int, List[str]] = {}
-    for mp_str in mounted_by_norm.values():
-        depth = len(Path(mp_str).parts)
-        depth_groups.setdefault(depth, []).append(mp_str)
-
+    # Unmount deepest paths first sequentially via DiskArbitration (avoids concurrent XNU VFS lock contention)
+    ordered_mounts = sorted(
+        mounted_by_norm.values(),
+        key=lambda p: (len(Path(p).parts), len(p)),
+        reverse=True,
+    )
     unmounted_paths: List[str] = []
     still_mounted: List[str] = []
-    for depth in sorted(depth_groups.keys(), reverse=True):
-        group = sorted(depth_groups[depth], key=len, reverse=True)
-        if len(group) == 1:
-            mp = group[0]
-            res = unmount_sshfs(Path(mp))
-            if res.get("ok") and not is_mounted(Path(mp)):
-                unmounted_paths.append(mp)
-            elif is_mounted(Path(mp)):
-                still_mounted.append(mp)
-        else:
-            with ThreadPoolExecutor(max_workers=min(4, len(group))) as pool:
-                futs = {mp: pool.submit(unmount_sshfs, Path(mp)) for mp in group}
-                for mp, fut in futs.items():
-                    try:
-                        res = fut.result()
-                    except Exception:
-                        res = {"ok": False}
-                    if res.get("ok") and not is_mounted(Path(mp)):
-                        unmounted_paths.append(mp)
-                    elif is_mounted(Path(mp)):
-                        still_mounted.append(mp)
+    for mp in ordered_mounts:
+        res = unmount_sshfs(Path(mp))
+        if res.get("ok") and not is_mounted(Path(mp)):
+            unmounted_paths.append(mp)
+        elif is_mounted(Path(mp)):
+            still_mounted.append(mp)
 
     still_mounted_norms = {normalize_mount_path(p) for p in still_mounted}
     if platform.system().lower() == "darwin":
@@ -2819,6 +2894,10 @@ def mount_all_machines(
         results = []
         remote_ids: List[str] = []
         for m in config.machines:
+            if non_interactive and m.is_opt_in_mount():
+                cdir = safe_lexical_resolve(root / m.id)
+                if not _machine_has_active_mounts(m.id, cdir) and not _get_machine_daemon_metas(m.id, cdir):
+                    continue
             res = mount_single_machine_root(
                 transport,
                 m,
@@ -3104,6 +3183,21 @@ def _primary_mount_for_machine(
     return None
 
 
+def _is_macos_session_healthy() -> bool:
+    """Detect whether the current macOS process has lost its bootstrap/opendirectoryd session
+    (`No user exists for uid 501` in `pwd.getpwuid`), which happens on macOS 15/26 if a background
+    helper outlives a `WindowServer` reset or GUI logout."""
+    if os.name != "posix":
+        return True
+    try:
+        import pwd
+
+        entry = pwd.getpwuid(os.getuid())
+        return bool(entry and entry.pw_name)
+    except Exception:
+        return False
+
+
 def reconcile_mounts_once(
     config: FleetConfig,
     transport: FleetTransport,
@@ -3113,17 +3207,18 @@ def reconcile_mounts_once(
     *,
     now_mono: Optional[float] = None,
     force_health_check: bool = False,
-    offline_fail_threshold: int = 2,
-    reconnect_settle_sec: float = 2.0,
+    offline_fail_threshold: int = 3,
+    reconnect_settle_sec: float = 2.5,
     from_login_app: bool = False,
     log_fn: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     """Run one zero-SSH-while-idle lifecycle reconciliation tick across all remote machines.
 
     - Steady online: pure TCP port-22 SYN probe ONLY (~1-5ms); ZERO SSH, ZERO SFTP, ZERO HDD spin-ups!
-    - Machine goes offline/reboots: after `offline_fail_threshold` (2) consecutive TCP failures (~5-8s,
-      faster than macOS's 12s disconnect banner), cleanly detaches ALL mounts and stops `rclone` daemons
-      while preserving permanent APFS container folders for Finder Sidebar Favorites.
+    - Opt-in VPN / HPC / Slurm nodes (e.g. `hawk`): skipped completely unless currently mounted!
+    - Machine goes offline/reboots: after `offline_fail_threshold` (3) consecutive TCP failures (~6-8s,
+      immune to transient Wi-Fi/mDNS blips yet faster than macOS's 12s disconnect banner), cleanly detaches
+      ALL mounts via DiskArbitration and stops `rclone` daemons while preserving permanent APFS containers.
     - Machine stays offline: ZERO retries, ZERO popups, ZERO log spam; backoff stays reset.
     - Machine comes back online: waits `reconnect_settle_sec` then automatically remounts everything
       fresh (picking up any DHCP IP change + cold WSL2 boot!) and refreshes Finder.
@@ -3140,20 +3235,53 @@ def reconcile_mounts_once(
             "needs_fast_recheck": False,
         }
 
-    remote_machines = [m for m in config.machines if not is_self_machine(m, transport.tailscale_self)]
-    if not remote_machines:
+    all_remote = [m for m in config.machines if not is_self_machine(m, transport.tailscale_self)]
+    if not all_remote:
         return {"ok": True, "actions": [], "needs_fast_recheck": False}
 
     mount_table = get_macos_mount_table()
-    ep_map = transport.fast_probe_all_endpoints(remote_machines, lan_timeout=0.55, ts_timeout=0.85)
+    active_by_id: Dict[str, bool] = {}
+    daemons_by_id: Dict[str, List[Tuple[str, Path, Dict[str, Any]]]] = {}
+    remote_machines: List[MachineConfig] = []
+
+    for m in all_remote:
+        cdir = safe_lexical_resolve(root / m.id)
+        dmetas = _get_machine_daemon_metas(m.id, cdir)
+        hmounts = _machine_has_active_mounts(m.id, cdir, mount_table=mount_table)
+        # Skip VPN/HPC/Slurm login hosts (e.g. `hawk`) completely unless the user explicitly mounted them!
+        if m.is_opt_in_mount() and not hmounts and not dmetas:
+            continue
+        active_by_id[m.id] = hmounts
+        daemons_by_id[m.id] = dmetas
+        remote_machines.append(m)
+
+    if not remote_machines:
+        return {"ok": True, "actions": [], "needs_fast_recheck": False}
+
+    ep_map = transport.fast_probe_all_endpoints(remote_machines, lan_timeout=0.75, ts_timeout=1.1)
 
     actions: List[Dict[str, Any]] = []
     finder_refresh_paths: List[Path] = []
     needs_fast_recheck = False
     detached_any = False
 
-    def _schedule_partial_retry(state: Dict[str, Any], res_dict: Dict[str, Any], is_followup: bool) -> None:
-        if res_dict.get("failed_drives"):
+    def _needs_partial_followup(res_dict: Dict[str, Any], machine_cfg: MachineConfig) -> bool:
+        if res_dict.get("failed_drives") or res_dict.get("sftp_fallback"):
+            return True
+        # If Windows mounted only 1 drive (`C:/`) with zero WSL mounts right after boot, do 1-2 quiet
+        # follow-up checks in case WSL2 (`Y:`) or secondary drives were still initializing!
+        if (
+            machine_cfg.os == "windows"
+            and len(res_dict.get("drives") or []) <= 1
+            and not res_dict.get("wsl_mounts")
+        ):
+            return True
+        return False
+
+    def _schedule_partial_retry(
+        state: Dict[str, Any], res_dict: Dict[str, Any], machine_cfg: MachineConfig, is_followup: bool
+    ) -> None:
+        if _needs_partial_followup(res_dict, machine_cfg):
             if not is_followup:
                 state["partial_retries_left"] = 3
                 state["partial_retry_delay"] = 15.0
@@ -3180,6 +3308,7 @@ def reconcile_mounts_once(
             m.id,
             {
                 "fail_count": 0,
+                "consecutive_mount_errors": 0,
                 "next_retry_at": 0.0,
                 "retry_backoff_sec": 0.0,
                 "partial_retry_at": 0.0,
@@ -3189,10 +3318,10 @@ def reconcile_mounts_once(
                 "last_host": "",
             },
         )
-        daemon_metas = _get_machine_daemon_metas(m.id, container_dir)
-        has_mounts = _machine_has_active_mounts(m.id, container_dir, mount_table=mount_table)
+        daemon_metas = daemons_by_id[m.id]
+        has_mounts = active_by_id[m.id]
 
-        # If macOS kernel `deadtimeout` or user clicked Disconnect, sweep orphaned `rclone` daemons cleanly
+        # If user clicked Disconnect in Finder, sweep orphaned `rclone` daemons cleanly
         if not has_mounts and daemon_metas:
             with _try_acquire_mount_lock() as locked:
                 if locked:
@@ -3203,6 +3332,7 @@ def reconcile_mounts_once(
         if has_mounts and ep.reachable:
             prev_fails = int(st.get("fail_count") or 0)
             st["fail_count"] = 0
+            st["consecutive_mount_errors"] = 0
             st["retry_backoff_sec"] = 0.0
             st["next_retry_at"] = 0.0
 
@@ -3236,6 +3366,18 @@ def reconcile_mounts_once(
                         dead_or_outdated = True
                         break
 
+            # On initial startup (`last_status == 'unknown'`), if Windows only has 1 drive (`C`) mounted
+            # and zero WSL mounts (e.g. from an incomplete boot pass), schedule a follow-up discovery pass!
+            if (
+                st.get("last_status") == "unknown"
+                and m.os == "windows"
+                and len(daemon_metas) <= 1
+                and int(st.get("partial_retries_left") or 0) == 0
+            ):
+                st["partial_retries_left"] = 2
+                st["partial_retry_delay"] = 10.0
+                st["partial_retry_at"] = now + 2.0
+
             if dead_or_outdated or need_probe:
                 needs_repair = dead_or_outdated
                 if not needs_repair:
@@ -3244,7 +3386,7 @@ def reconcile_mounts_once(
                         needs_repair = True
                     else:
                         p_stem, p_mp, _p_meta = primary
-                        health = _probe_mount_health(p_mp, p_stem, timeout_sec=5.0, expected_host=ep.host)
+                        health = _probe_mount_health(p_mp, p_stem, timeout_sec=6.0, expected_host=ep.host)
                         if health != "healthy":
                             needs_repair = True
 
@@ -3259,11 +3401,11 @@ def reconcile_mounts_once(
                             if res.get("ok"):
                                 st["last_status"] = "mounted"
                                 st["last_host"] = ep.host
-                                _schedule_partial_retry(st, res, is_followup=False)
+                                _schedule_partial_retry(st, res, m, is_followup=False)
                                 finder_refresh_paths.extend([root, container_dir])
                                 actions.append({"machine_id": m.id, "action": "remounted", "host": ep.host})
                             else:
-                                next_b = 120.0 if res.get("permission_denied") else 10.0
+                                next_b = 300.0 if res.get("permission_denied") else 15.0
                                 st["retry_backoff_sec"] = next_b
                                 st["next_retry_at"] = now + next_b
                                 st["last_status"] = "error"
@@ -3272,14 +3414,14 @@ def reconcile_mounts_once(
                                 )
                             continue
 
-            # Follow-up retry for any slow drive or cold-booting WSL2 (`Y:`) that failed right after PC boot
+            # Follow-up retry for any slow drive, sftp_fallback, or cold-booting WSL2 (`Y:`) right after PC boot
             if int(st.get("partial_retries_left") or 0) > 0 and now >= float(st.get("partial_retry_at") or 0.0):
                 with _try_acquire_mount_lock() as locked:
                     if locked:
                         transport.resolve_endpoint(m, force_refresh=True)
                         res_p = mount_single_machine_root(transport, m, root, from_login_app=False)
                         if res_p.get("ok"):
-                            _schedule_partial_retry(st, res_p, is_followup=True)
+                            _schedule_partial_retry(st, res_p, m, is_followup=True)
                             finder_refresh_paths.extend([root, container_dir])
                             if log_fn:
                                 remaining = len(res_p.get("failed_drives") or [])
@@ -3295,13 +3437,13 @@ def reconcile_mounts_once(
                                 }
                             )
                         else:
-                            _schedule_partial_retry(st, {"failed_drives": ["retry"]}, is_followup=True)
+                            _schedule_partial_retry(st, {"failed_drives": ["retry"]}, m, is_followup=True)
 
             st["last_status"] = "mounted"
             st["last_host"] = ep.host
             continue
 
-        # CASE 2: Currently MOUNTED & TCP UNREACHABLE -> fast confirm then clean auto-detach!
+        # CASE 2: Currently MOUNTED & TCP UNREACHABLE -> confirm 3x then clean auto-detach!
         if has_mounts and not ep.reachable:
             st["fail_count"] = int(st.get("fail_count") or 0) + 1
             if st["fail_count"] < max(1, int(offline_fail_threshold)):
@@ -3320,6 +3462,7 @@ def reconcile_mounts_once(
                         continue
                     detach = unmount_machine_mounts(m.id, container_dir)
                     st["fail_count"] = 0
+                    st["consecutive_mount_errors"] = 0
                     st["retry_backoff_sec"] = 0.0
                     st["next_retry_at"] = 0.0
                     st["partial_retries_left"] = 0
@@ -3357,11 +3500,12 @@ def reconcile_mounts_once(
                 res = mount_single_machine_root(transport, m, root, from_login_app=False)
                 if res.get("ok"):
                     st["fail_count"] = 0
+                    st["consecutive_mount_errors"] = 0
                     st["retry_backoff_sec"] = 0.0
                     st["next_retry_at"] = 0.0
                     st["last_status"] = "mounted"
                     st["last_host"] = ep.host
-                    _schedule_partial_retry(st, res, is_followup=False)
+                    _schedule_partial_retry(st, res, m, is_followup=False)
                     finder_refresh_paths.extend([root, container_dir])
                     if raw_root != root and raw_root.exists():
                         finder_refresh_paths.append(raw_root)
@@ -3369,30 +3513,47 @@ def reconcile_mounts_once(
                         log_fn(f"{m.id}: came online ({ep.host}); mounted automatically")
                     actions.append({"machine_id": m.id, "action": "mounted_online", "host": ep.host})
                 else:
+                    err_str = str(res.get("error") or "")
+                    # Guard against dead macOS GUI/opendirectoryd session (`No user exists for uid 501`)
+                    if "no user exists for uid" in err_str.lower():
+                        if log_fn:
+                            log_fn("Detected stale macOS user session (`No user exists for uid`); pausing watcher.")
+                        return {
+                            "ok": False,
+                            "stale_session": True,
+                            "actions": actions,
+                            "needs_fast_recheck": False,
+                        }
+                    err_cnt = int(st.get("consecutive_mount_errors") or 0) + 1
+                    st["consecutive_mount_errors"] = err_cnt
                     prev_b = float(st.get("retry_backoff_sec") or 0.0)
                     if res.get("permission_denied"):
-                        next_b = 120.0
+                        next_b = 600.0
+                    elif err_cnt >= 5:
+                        next_b = 600.0
                     else:
-                        next_b = 10.0 if prev_b <= 0 else min(120.0, prev_b * 2.0)
+                        next_b = 15.0 if prev_b <= 0 else min(600.0, prev_b * 2.0)
                     st["retry_backoff_sec"] = next_b
                     st["next_retry_at"] = now + next_b
                     st["last_status"] = "error"
                     if log_fn:
-                        log_fn(f"{m.id}: auto-mount attempt failed ({res.get('error')}); retrying in {int(next_b)}s")
+                        log_fn(f"{m.id}: auto-mount attempt failed ({err_str}); retrying in {int(next_b)}s")
                     actions.append(
                         {
                             "machine_id": m.id,
                             "action": "mount_failed",
-                            "error": res.get("error"),
+                            "error": err_str,
                             "retry_in_sec": next_b,
                         }
                     )
             continue
 
-        # CASE 4: Currently UNMOUNTED & TCP UNREACHABLE -> stay quiet, reset backoff for instant reconnect
+        # CASE 4: Currently UNMOUNTED & TCP UNREACHABLE -> stay quiet; reset backoff ONLY if previously mounted/healthy
         st["fail_count"] = 0
-        st["retry_backoff_sec"] = 0.0
-        st["next_retry_at"] = 0.0
+        if st.get("last_status") != "error":
+            st["consecutive_mount_errors"] = 0
+            st["retry_backoff_sec"] = 0.0
+            st["next_retry_at"] = 0.0
         st["partial_retries_left"] = 0
         st["partial_retry_at"] = 0.0
         st["partial_retry_delay"] = 0.0
@@ -3416,7 +3577,7 @@ def reconcile_mounts_once(
 
 def watch_fleet_mounts(
     base_dir: Optional[Path] = None,
-    interval_sec: float = 3.0,
+    interval_sec: float = 4.0,
     from_login_app: bool = False,
     once: bool = False,
     log_fn: Optional[Callable[[str], None]] = None,
@@ -3424,7 +3585,7 @@ def watch_fleet_mounts(
     """Run the lightweight on-demand mount lifecycle watcher.
 
     Uses pure TCP port-22 probes (zero SSH/PowerShell/HDD-wakeup while idle) to automatically detach
-    mounts within ~5-7s when a PC shuts down or restarts (beating macOS's 12s disconnect alert), and
+    mounts within ~6-8s when a PC shuts down or restarts (beating macOS's 12s disconnect alert), and
     automatically remount them when it comes back online or when macOS wakes from sleep.
     """
     cache_dir = Path.home() / ".cache" / "remote-fleet"
@@ -3494,6 +3655,11 @@ def watch_fleet_mounts(
             _log(f"On-demand mount watcher started (pid={os.getpid()}, interval={interval_sec:.1f}s)")
 
         while not stop_event.is_set():
+            # Exit cleanly (`rc=0`, so Swift host also exits) if our macOS GUI bootstrap session died!
+            if not _is_macos_session_healthy():
+                _log("macOS user session is no longer active; stopping watcher cleanly.")
+                return 0
+
             cur_mtime = _cfg_mtime()
             if cur_mtime != last_cfg_mtime:
                 last_cfg_mtime = cur_mtime
@@ -3514,8 +3680,8 @@ def watch_fleet_mounts(
             woke_from_sleep = wake_signaled["flag"] or (wall_jump > 15.0)
             wake_signaled["flag"] = False
             if woke_from_sleep:
-                _log("Detected macOS wake from sleep; waiting 3s for network before verifying mounts.")
-                if stop_event.wait(3.0):
+                _log("Detected macOS wake from sleep; waiting 4s for network before verifying mounts.")
+                if stop_event.wait(4.0):
                     break
 
             try:
@@ -3533,14 +3699,17 @@ def watch_fleet_mounts(
                 _log(f"Watcher tick error: {exc}")
                 tick = {"ok": False, "needs_fast_recheck": False}
 
+            if tick.get("stale_session"):
+                return 0
+
             first_tick = False
             if once:
                 return 0
 
             sleep_sec = (
-                min(0.8, max(0.4, float(interval_sec)))
+                min(1.2, max(0.8, float(interval_sec)))
                 if tick.get("needs_fast_recheck")
-                else max(1.0, float(interval_sec))
+                else max(2.0, float(interval_sec))
             )
             wake_event.clear()
             wake_event.wait(timeout=sleep_sec)
