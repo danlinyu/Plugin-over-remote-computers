@@ -2276,12 +2276,46 @@ class TestMacIntegration(unittest.TestCase):
                     probe_stems.append(stem)
                     return probe_behavior["val"]
 
+                from remote_fleet.mac_integration import _parse_ifconfig_vpn_ipv4
+
+                sample_ifconfig_no_vpn = (
+                    "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n"
+                    "\tinet 127.0.0.1 netmask 0xff000000\n"
+                    "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
+                    "\tinet 192.168.68.55 netmask 0xffffff00\n"
+                    "utun0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380\n"
+                    "\tinet6 fe80::1%utun0 prefixlen 64\n"
+                    "utun2: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280\n"
+                    "\tinet 100.100.12.34 --> 100.100.12.34 netmask 0xffffffff\n"
+                )
+                self.assertEqual(_parse_ifconfig_vpn_ipv4(sample_ifconfig_no_vpn), [])
+                sample_ifconfig_cisco = (
+                    sample_ifconfig_no_vpn
+                    + "utun4: flags=80d1<UP,POINTOPOINT,RUNNING,NOARP,MULTICAST> mtu 1406\n"
+                    + "\tinet 10.242.18.45 --> 10.242.18.45 netmask 0xfffffc00\n"
+                )
+                self.assertEqual(_parse_ifconfig_vpn_ipv4(sample_ifconfig_cisco), ["10.242.18.45"])
+
                 probe_behavior = {"val": "healthy"}
                 current_ep = {"ep": online_ep}
+                vpn_state = {"up": False}
+                hawk_ep: dict[str, EndpointStatus] = {
+                    "ep": EndpointStatus(
+                        machine_id="hawk",
+                        transport="lan",
+                        host="hawk.csam.montclair.edu",
+                        port=22,
+                        reachable=True,
+                        latency_ms=22.0,
+                    )
+                }
 
                 def fake_fast_probe_all(ms: list[MachineConfig], **kw: object) -> dict[str, EndpointStatus]:
                     probed_machines.extend(m.id for m in ms)
-                    return {m.id: current_ep["ep"] for m in ms}
+                    out_eps: dict[str, EndpointStatus] = {}
+                    for m in ms:
+                        out_eps[m.id] = hawk_ep["ep"] if m.id == "hawk" else current_ep["ep"]
+                    return out_eps
 
                 with (
                     patch("remote_fleet.mac_integration.Path.home", return_value=fake_home),
@@ -2297,10 +2331,15 @@ class TestMacIntegration(unittest.TestCase):
                     patch("remote_fleet.mac_integration._refresh_finder_paths", side_effect=lambda ps: refreshed.append(list(ps))),
                     patch("remote_fleet.mac_integration.cleanup_remote_fleet_cache", return_value={"removed_count": 0}),
                     patch("remote_fleet.mac_integration.time.sleep", return_value=None),
+                    patch("remote_fleet.mac_integration._has_active_vpn_tunnel", side_effect=lambda: vpn_state["up"]),
                     patch.object(tr, "fast_probe_all_endpoints", side_effect=fake_fast_probe_all),
-                    patch.object(tr, "resolve_endpoint", side_effect=lambda m, **kw: current_ep["ep"]),
+                    patch.object(
+                        tr,
+                        "resolve_endpoint",
+                        side_effect=lambda m, **kw: (hawk_ep["ep"] if m.id == "hawk" else current_ep["ep"]),
+                    ),
                 ):
-                    # Tick A: Steady online -> ZERO mount calls, ZERO `_probe_mount_health`, and `hawk` is NEVER probed!
+                    # Tick A: Steady online (VPN off) -> ZERO mount calls, ZERO `_probe_mount_health`, and `hawk` is NEVER probed!
                     t_a = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=100.0, force_health_check=False)
                     self.assertEqual(t_a["actions"], [])
                     self.assertFalse(t_a["needs_fast_recheck"])
@@ -2385,6 +2424,59 @@ class TestMacIntegration(unittest.TestCase):
                         self.assertEqual(t_h3["actions"][0]["action"], "partial_retry_mounted")
                         t_h4 = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=440.0)
                         self.assertEqual(t_h4["actions"], [])
+
+                    # Tick H-VPN: Cisco AnyConnect connects -> `hawk` auto-mounts, sends ZERO port-22 `[preauth]`
+                    # spam while mounted, and auto-detaches cleanly when Cisco VPN disconnects!
+                    def fake_mount_hawk(
+                        transport_arg: FleetTransport, m: MachineConfig, base_d: Path, **kw: object
+                    ) -> dict[str, object]:
+                        h_mp = (root / "hawk" / "Home").resolve()
+                        h_mp.mkdir(parents=True, exist_ok=True)
+                        mounted_set.add(str(h_mp))
+                        (daemons / "hawk-Home.json").write_text(
+                            json.dumps(
+                                {
+                                    "schema": DAEMON_SCHEMA_VERSION,
+                                    "pid": 40999,
+                                    "port": 51999,
+                                    "host": "hawk.csam.montclair.edu",
+                                    "machine_id": "hawk",
+                                    "mount_point": str(h_mp),
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                        return {"ok": True, "machine_id": "hawk", "mount_point": str(base_d / "hawk"), "subdirs": ["Home"]}
+
+                    probed_machines.clear()
+                    vpn_state["up"] = True
+                    with patch("remote_fleet.mac_integration.mount_single_machine_root", side_effect=fake_mount_hawk):
+                        t_v1 = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=500.0)
+                    self.assertIn("hawk", probed_machines)
+                    self.assertEqual([a["machine_id"] for a in t_v1["actions"]], ["hawk"])
+                    self.assertEqual(t_v1["actions"][0]["action"], "mounted_online")
+
+                    # Steady state on VPN -> `hawk` is NOT port-22 probed every 4s (zero `fail2ban` risk!)
+                    probed_machines.clear()
+                    t_v2 = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=504.0, force_health_check=False)
+                    self.assertEqual(probed_machines, ["pc"])
+                    self.assertEqual(t_v2["actions"], [])
+
+                    # Cisco VPN disconnects -> `hawk` is probed, misses 3x, and detaches cleanly!
+                    vpn_state["up"] = False
+                    hawk_ep["ep"] = EndpointStatus(
+                        machine_id="hawk",
+                        transport="unreachable",
+                        host="hawk.csam.montclair.edu",
+                        port=22,
+                        reachable=False,
+                        error="timed out",
+                    )
+                    reconcile_mounts_once(cfg, tr, root, root, states, now_mono=508.0)
+                    reconcile_mounts_once(cfg, tr, root, root, states, now_mono=509.2)
+                    t_v3 = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=510.4)
+                    self.assertEqual(t_v3["actions"][0]["machine_id"], "hawk")
+                    self.assertEqual(t_v3["actions"][0]["action"], "detached_offline")
 
                     # Tick I: Stale macOS GUI session (`No user exists for uid 501`) immediately returns `stale_session=True`!
                     mounted_set.clear()

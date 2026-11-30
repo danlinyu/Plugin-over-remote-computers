@@ -50,7 +50,7 @@ from remote_fleet.mount import (
     safe_lexical_resolve,
     unmount_sshfs,
 )
-from remote_fleet.transport import FleetTransport
+from remote_fleet.transport import EndpointStatus, FleetTransport
 
 
 SSH_BEGIN_MARKER = "# >>> remote-fleet-ssh >>>"
@@ -3040,10 +3040,11 @@ def mount_all_machines(
         _cleanup_legacy_nfsmounts(root, raw_root=raw_root)
         transport.resolve_all_endpoints(config.machines, force_refresh=True)
 
+        vpn_up = _has_active_vpn_tunnel() if non_interactive else False
         results = []
         remote_ids: List[str] = []
         for m in config.machines:
-            if non_interactive and m.is_opt_in_mount():
+            if non_interactive and m.is_opt_in_mount() and not vpn_up:
                 cdir = safe_lexical_resolve(root / m.id)
                 if not _machine_has_active_mounts(m.id, cdir) and not _get_machine_daemon_metas(m.id, cdir):
                     continue
@@ -3347,6 +3348,65 @@ def _is_macos_session_healthy() -> bool:
         return False
 
 
+def _parse_ifconfig_vpn_ipv4(ifconfig_text: str) -> List[str]:
+    """Extract active non-Tailscale VPN tunnel IPv4 addresses (e.g. Cisco AnyConnect / Secure Client `utun*`/`cscotun*`)
+    from `/sbin/ifconfig` output.
+
+    macOS system `utun0..3` interfaces (iCloud Private Relay / IDS) only carry link-local IPv6 (`fe80::`), never IPv4.
+    Tailscale uses CGNAT `100.64.0.0/10` (`100.64.*`..`100.127.*`). Any other `UP` tunnel interface (`utun*`,
+    `cscotun*`, `ppp*`, `ipsec*`, `tun*`, `tap*`, `gpd*`) carrying an IPv4 `inet` address indicates an active VPN!
+    """
+    vpn_ips: List[str] = []
+    in_vpn_iface = False
+    for raw_line in (ifconfig_text or "").splitlines():
+        if raw_line and not raw_line[0].isspace():
+            hdr = re.match(r"^([A-Za-z0-9_.-]+):\s+flags=[0-9a-fA-F]+<([^>]*)>", raw_line)
+            if hdr:
+                iface = hdr.group(1).lower()
+                flags = {f.strip().upper() for f in hdr.group(2).split(",") if f.strip()}
+                in_vpn_iface = bool(
+                    "UP" in flags
+                    and re.match(r"^(utun|cscotun|ppp|ipsec|tun|tap|gpd)\d*$", iface)
+                )
+            else:
+                in_vpn_iface = False
+            continue
+        if not in_vpn_iface:
+            continue
+        m_inet = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)\b", raw_line)
+        if not m_inet:
+            continue
+        ip = m_inet.group(1)
+        octets = [int(x) for x in ip.split(".")]
+        if octets[0] == 127 or (octets[0] == 169 and octets[1] == 254):
+            continue
+        if octets[0] == 100 and 64 <= octets[1] <= 127:
+            continue
+        if ip not in vpn_ips:
+            vpn_ips.append(ip)
+    return vpn_ips
+
+
+def _has_active_vpn_tunnel() -> bool:
+    """Fast (~2ms), zero-network local check for an active VPN tunnel (e.g. Cisco AnyConnect / Secure Client)."""
+    ifconfig_bin = "/sbin/ifconfig" if os.path.exists("/sbin/ifconfig") else shutil.which("ifconfig")
+    if not ifconfig_bin:
+        return False
+    try:
+        proc = subprocess.run(
+            [ifconfig_bin],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return False
+        return bool(_parse_ifconfig_vpn_ipv4(proc.stdout))
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+
+
 def reconcile_mounts_once(
     config: FleetConfig,
     transport: FleetTransport,
@@ -3364,7 +3424,9 @@ def reconcile_mounts_once(
     """Run one zero-SSH-while-idle lifecycle reconciliation tick across all remote machines.
 
     - Steady online: pure TCP port-22 SYN probe ONLY (~1-5ms); ZERO SSH, ZERO SFTP, ZERO HDD spin-ups!
-    - Opt-in VPN / HPC / Slurm nodes (e.g. `hawk`): skipped completely unless currently mounted!
+    - VPN / HPC / Slurm nodes (e.g. `hawk`): completely skipped while VPN is off; automatically detected &
+      mounted when Cisco/campus VPN connects; zero port-22 `[preauth]` spam while mounted (preventing HPC
+      `fail2ban`); automatically detached when VPN disconnects!
     - Machine goes offline/reboots: after `offline_fail_threshold` (3) consecutive TCP failures (~6-8s,
       immune to transient Wi-Fi/mDNS blips yet faster than macOS's 12s disconnect banner), cleanly detaches
       ALL mounts via DiskArbitration and stops `rclone` daemons while preserving permanent APFS containers.
@@ -3388,26 +3450,53 @@ def reconcile_mounts_once(
     if not all_remote:
         return {"ok": True, "actions": [], "needs_fast_recheck": False}
 
+    vpn_active = _has_active_vpn_tunnel() if any(m.is_opt_in_mount() for m in all_remote) else False
     mount_table = get_macos_mount_table()
     active_by_id: Dict[str, bool] = {}
     daemons_by_id: Dict[str, List[Tuple[str, Path, Dict[str, Any]]]] = {}
     remote_machines: List[MachineConfig] = []
+    probe_machines: List[MachineConfig] = []
+    synthesized_eps: Dict[str, EndpointStatus] = {}
 
     for m in all_remote:
         cdir = safe_lexical_resolve(root / m.id)
         dmetas = _get_machine_daemon_metas(m.id, cdir)
         hmounts = _machine_has_active_mounts(m.id, cdir, mount_table=mount_table)
-        # Skip VPN/HPC/Slurm login hosts (e.g. `hawk`) completely unless the user explicitly mounted them!
-        if m.is_opt_in_mount() and not hmounts and not dmetas:
-            continue
+        if m.is_opt_in_mount():
+            st_prev = machine_states.get(m.id) or {}
+            if not hmounts and not dmetas:
+                # VPN is off -> reset any stale VPN probe timer and skip completely (zero external packets!)
+                if not vpn_active:
+                    st_prev.pop("next_vpn_probe_at", None)
+                    continue
+                if now < float(st_prev.get("next_retry_at") or 0.0):
+                    continue
+                if st_prev.get("last_status") == "offline" and now < float(st_prev.get("next_vpn_probe_at") or 0.0):
+                    continue
+            elif vpn_active and not force_health_check and int(st_prev.get("fail_count") or 0) == 0:
+                # Already mounted over an active VPN tunnel -> do NOT hammer campus HPC `sshd` with raw TCP
+                # port-22 `[preauth]` probes every 4s (avoids `fail2ban`!); rely on live rclone daemon + 60s check!
+                recorded_host = str((dmetas[0][2].get("host") if dmetas else "") or m.lan_host or m.id)
+                synthesized_eps[m.id] = EndpointStatus(
+                    machine_id=m.id,
+                    transport="lan",
+                    host=recorded_host,
+                    port=m.port,
+                    reachable=True,
+                    latency_ms=1.0,
+                )
         active_by_id[m.id] = hmounts
         daemons_by_id[m.id] = dmetas
         remote_machines.append(m)
+        if m.id not in synthesized_eps:
+            probe_machines.append(m)
 
     if not remote_machines:
         return {"ok": True, "actions": [], "needs_fast_recheck": False}
 
-    ep_map = transport.fast_probe_all_endpoints(remote_machines, lan_timeout=0.75, ts_timeout=1.1)
+    ep_map: Dict[str, EndpointStatus] = dict(synthesized_eps)
+    if probe_machines:
+        ep_map.update(transport.fast_probe_all_endpoints(probe_machines, lan_timeout=0.9, ts_timeout=1.2))
 
     actions: List[Dict[str, Any]] = []
     finder_refresh_paths: List[Path] = []
@@ -3676,7 +3765,7 @@ def reconcile_mounts_once(
                     err_cnt = int(st.get("consecutive_mount_errors") or 0) + 1
                     st["consecutive_mount_errors"] = err_cnt
                     prev_b = float(st.get("retry_backoff_sec") or 0.0)
-                    if res.get("permission_denied"):
+                    if res.get("permission_denied") or (m.is_opt_in_mount() and err_cnt >= 2):
                         next_b = 600.0
                     elif err_cnt >= 5:
                         next_b = 600.0
@@ -3703,6 +3792,8 @@ def reconcile_mounts_once(
             st["consecutive_mount_errors"] = 0
             st["retry_backoff_sec"] = 0.0
             st["next_retry_at"] = 0.0
+        if m.is_opt_in_mount():
+            st["next_vpn_probe_at"] = now + 30.0
         st["partial_retries_left"] = 0
         st["partial_retry_at"] = 0.0
         st["partial_retry_delay"] = 0.0
