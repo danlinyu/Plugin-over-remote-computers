@@ -32,6 +32,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from remote_fleet.config import (
     FleetConfig,
     MachineConfig,
+    ensure_macos_tailscale_cli_shim,
     find_tailscale_binary,
     merge_tailscale_into_config,
     query_tailscale_nodes,
@@ -307,16 +308,9 @@ def install_and_connect_tailscale_macos(wait_seconds: int = 180) -> bool:
             return False
         print("  [OK] Installed /Applications/Tailscale.app!")
 
-    # Symlink CLI into ~/.local/bin/tailscale so `tailscale` works in Terminal
-    local_bin = Path.home() / ".local" / "bin"
-    local_bin.mkdir(parents=True, exist_ok=True)
-    ts_link = local_bin / "tailscale"
-    try:
-        if ts_link.is_symlink() or ts_link.exists():
-            ts_link.unlink()
-        ts_link.symlink_to(app_cli)
-    except OSError:
-        pass
+    # Put a wrapper SCRIPT at ~/.local/bin/tailscale so `tailscale` works in Terminal. Never a symlink:
+    # Tailscale.app aborts ("bundleIdentifier is unknown to the registry") when exec'd through one.
+    ensure_macos_tailscale_cli_shim()
 
     if ensure_macos_tailscale_connected(quiet_if_missing=True):
         return True

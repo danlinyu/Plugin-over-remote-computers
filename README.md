@@ -72,6 +72,28 @@ Once you drag **`~/RemoteComputers`** into your **macOS Finder Sidebar** (and re
 
 ---
 
+## 4. VPN / Slurm Clusters (e.g. Montclair `hawk`)
+
+A machine tagged `vpn`, `hpc`, or `slurm` in `~/.config/remote-fleet/fleet.json` is treated as a guest system, not as a Home LAN box:
+
+- **Auto-connects only when its VPN is up.** While unmounted it is looked at once a minute, and a `vpn`-tagged host is probed only while macOS routes it through a VPN tunnel interface (a local routing-table check). With the VPN disconnected nothing is sent to the cluster and no SSH is attempted. Once the VPN connects, `~/RemoteComputers/<id>/Home` appears by itself within about a minute; when the VPN drops it is detached within seconds.
+- **Failed mounts back off** 2 min, 4, 8, ... up to 30 min. If you unmount it by hand it stays unmounted for the rest of that VPN session.
+- **Strictly manual instead?** Add `"opt_in_only": true` to the machine entry: the watcher then never probes or mounts it on its own.
+- **No detached compute on the login node.** `fleet_start_job` / `fleet jobs start` refuse machines tagged `slurm` (`error_code: scheduler_required`); submit through the scheduler (`sbatch` / `salloc` + `srun`). File browsing, edits, and quick commands still work.
+- **Verified host key.** Mounts of `slurm` machines go through `/usr/bin/ssh` with `StrictHostKeyChecking=yes`.
+
+---
+
+## 5. Keeping the Mac Mini Idle
+
+The mount watcher (`Remote Fleet Mount.app` -> `fleet watch-mounts`) runs all day, so its steady-state tick is deliberately tiny: one `/sbin/mount` read plus one TCP connect per machine to the address that answered last time. No SSH, no DNS, no helper processes. Things that must stay true:
+
+- **Never call the Tailscale CLI through a symlink into `Tailscale.app`.** The app binary aborts on every such call (`The current bundleIdentifier is unknown to the registry`). `~/.local/bin/tailscale` is therefore a small wrapper script, `find_tailscale_binary()` always resolves to the real path, and a crashing CLI is not retried for 15 minutes.
+- **The on-disk NFS handle cache is emptied on every (re)mount** (`~/.cache/remote-fleet/nfs-handles/<mount>`); rclone itself never prunes it.
+- Logs: `~/.cache/remote-fleet/watcher.log` (what the watcher did) and `login-mount.log` (the host app).
+
+---
+
 ## Running Tests
 
 ```bash

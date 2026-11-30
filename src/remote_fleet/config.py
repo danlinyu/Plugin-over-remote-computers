@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import platform
 import shutil
 import socket
 import subprocess
+import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -304,25 +306,152 @@ def _is_macos_tailscale_daemon_active() -> bool:
     return False
 
 
+MACOS_TAILSCALE_APP_BIN = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+
+
+def _macos_tailscale_app_binary_for(candidate: str) -> Optional[str]:
+    """Return the REAL in-bundle executable if `candidate` is a symlink or tiny wrapper script that leads
+    into `Tailscale.app`, else None (a genuine standalone CLI such as Homebrew's `tailscale`).
+
+    CRITICAL macOS FACT: the Tailscale GUI binary doubles as the CLI, but it locates its bundle from the
+    path it was exec'd with. Exec'ing it through a SYMLINK (e.g. `~/.local/bin/tailscale` ->
+    `/Applications/Tailscale.app/Contents/MacOS/Tailscale`) makes every single invocation abort with
+    `BundleIdentifiers.swift: Fatal error: The current bundleIdentifier is unknown to the registry`
+    (SIGTRAP + a crash report), even while Tailscale itself is running fine. Always exec the real path.
+    """
+    try:
+        real = os.path.realpath(candidate)
+    except OSError:
+        return None
+    if ".app/Contents/MacOS/" in real:
+        return real
+    try:
+        if os.path.isfile(real) and os.path.getsize(real) <= 4096:
+            with open(real, "r", encoding="utf-8", errors="ignore") as fp:
+                if "Tailscale.app/Contents/MacOS/Tailscale" in fp.read():
+                    return MACOS_TAILSCALE_APP_BIN
+    except OSError:
+        return None
+    return None
+
+
 def find_tailscale_binary() -> Optional[str]:
-    """Locate the `tailscale` CLI across Linux, macOS, and Windows safely."""
+    """Locate the `tailscale` CLI across Linux, macOS, and Windows safely.
+
+    Never returns a symlink into `Tailscale.app` (see `_macos_tailscale_app_binary_for`), and only returns
+    the macOS app binary while the Tailscale app / network extension is actually running."""
     override = os.environ.get("REMOTE_FLEET_TAILSCALE_BIN")
     if override and Path(override).exists():
         return override
+
+    app_bins: List[str] = []
+    cli_candidates: List[str] = []
     found = shutil.which("tailscale")
     if found:
-        return found
-    for cli_cand in (
-        "/usr/local/bin/tailscale",
-        "/opt/homebrew/bin/tailscale",
-        r"C:\Program Files\Tailscale\tailscale.exe",
-    ):
-        if os.path.exists(cli_cand):
+        cli_candidates.append(found)
+    cli_candidates.extend(
+        [
+            "/usr/local/bin/tailscale",
+            "/opt/homebrew/bin/tailscale",
+            r"C:\Program Files\Tailscale\tailscale.exe",
+        ]
+    )
+    for cli_cand in cli_candidates:
+        if not os.path.exists(cli_cand):
+            continue
+        bundle_bin = _macos_tailscale_app_binary_for(cli_cand)
+        if bundle_bin is None:
             return cli_cand
-    app_bin = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
-    if os.path.exists(app_bin) and _is_macos_tailscale_daemon_active():
-        return app_bin
+        if bundle_bin not in app_bins:
+            app_bins.append(bundle_bin)
+
+    if MACOS_TAILSCALE_APP_BIN not in app_bins:
+        app_bins.append(MACOS_TAILSCALE_APP_BIN)
+    for app_bin in app_bins:
+        if os.path.exists(app_bin):
+            return app_bin if _is_macos_tailscale_daemon_active() else None
     return None
+
+
+def ensure_macos_tailscale_cli_shim(
+    local_bin: Optional[Path] = None,
+    create_if_missing: bool = True,
+) -> Optional[Path]:
+    """Make `~/.local/bin/tailscale` a tiny wrapper SCRIPT that execs the real `Tailscale.app` binary.
+
+    Replaces the symlink that older versions of this tool created there, which crashes on every single
+    call (see `_macos_tailscale_app_binary_for`). Never touches a genuine standalone CLI or an unrelated
+    file. Returns the shim path when it is in place, else None."""
+    if platform.system().lower() != "darwin" or not os.path.exists(MACOS_TAILSCALE_APP_BIN):
+        return None
+    bin_dir = local_bin or (Path.home() / ".local" / "bin")
+    shim = bin_dir / "tailscale"
+    body = (
+        "#!/bin/sh\n"
+        "# Managed by remote-fleet. Tailscale.app must be started by its real path: through a symlink it\n"
+        "# aborts with 'The current bundleIdentifier is unknown to the registry'.\n"
+        f'exec "{MACOS_TAILSCALE_APP_BIN}" "$@"\n'
+    )
+    try:
+        if shim.is_symlink():
+            if shim.exists() and ".app/Contents/MacOS/" not in os.path.realpath(str(shim)):
+                return None
+            shim.unlink()
+        elif shim.exists():
+            existing = ""
+            if shim.is_file() and shim.stat().st_size <= 4096:
+                existing = shim.read_text(encoding="utf-8", errors="ignore")
+            if existing == body:
+                return shim
+            if "Tailscale.app/Contents/MacOS/Tailscale" not in existing:
+                return None
+        elif not create_if_missing:
+            return None
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        shim.write_text(body, encoding="utf-8")
+        shim.chmod(0o755)
+        return shim
+    except OSError:
+        return None
+
+
+# Circuit breaker: if the Tailscale CLI ever dies from a signal (a crash), do not exec it again for a while.
+# A background watcher that re-runs a crashing binary every few seconds floods `ReportCrash`, `trustd`,
+# `opendirectoryd` and the unified log until the whole Mac becomes unresponsive.
+_TAILSCALE_CLI_LOCK = threading.Lock()
+_TAILSCALE_CLI_STATE: Dict[str, float] = {"crash_until": 0.0}
+TAILSCALE_CRASH_BACKOFF_SEC = 900.0
+
+
+def _run_tailscale_status_json(timeout_sec: float) -> Optional[Dict[str, Any]]:
+    """Run `tailscale status --json` at most once at a time and return the parsed payload (None on failure)."""
+    with _TAILSCALE_CLI_LOCK:
+        if time.monotonic() < float(_TAILSCALE_CLI_STATE.get("crash_until") or 0.0):
+            return None
+        ts_bin = find_tailscale_binary()
+        if not ts_bin:
+            return None
+        try:
+            proc = subprocess.run(
+                [ts_bin, "status", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+            )
+        except Exception:
+            return None
+        rc = proc.returncode
+        if isinstance(rc, int) and rc < 0:
+            _TAILSCALE_CLI_STATE["crash_until"] = time.monotonic() + TAILSCALE_CRASH_BACKOFF_SEC
+            return None
+        if rc != 0 or not str(proc.stdout or "").strip():
+            return None
+        try:
+            data = json.loads(proc.stdout)
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) else None
 
 
 @dataclass
@@ -406,60 +535,45 @@ def is_tailscale_only_host(host: str) -> bool:
 
 
 _TAILSCALE_RUNNING_CACHE: Dict[str, Any] = {"ts": 0.0, "val": False}
+_TAILSCALE_RUNNING_LOCK = threading.Lock()
 
 
 def is_local_tailscale_running(timeout_sec: float = 1.5, max_cache_age_sec: float = 30.0) -> bool:
     """Return True only if Tailscale is installed on THIS computer and `BackendState == 'Running'`."""
-    now = time.monotonic()
-    if max_cache_age_sec > 0 and not os.environ.get("REMOTE_FLEET_TAILSCALE_BIN"):
-        cached_ts = float(_TAILSCALE_RUNNING_CACHE.get("ts") or 0.0)
-        if cached_ts > 0.0 and (now - cached_ts) < max_cache_age_sec:
-            return bool(_TAILSCALE_RUNNING_CACHE.get("val"))
+    use_cache = max_cache_age_sec > 0 and not os.environ.get("REMOTE_FLEET_TAILSCALE_BIN")
 
-    ts_bin = find_tailscale_binary()
-    if not ts_bin:
-        _TAILSCALE_RUNNING_CACHE["ts"] = now
-        _TAILSCALE_RUNNING_CACHE["val"] = False
-        return False
-    try:
-        proc = subprocess.run(
-            [ts_bin, "status", "--json"],
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-            check=False,
-        )
-        if proc.returncode != 0 or not proc.stdout.strip():
-            _TAILSCALE_RUNNING_CACHE["ts"] = now
-            _TAILSCALE_RUNNING_CACHE["val"] = False
-            return False
-        data = json.loads(proc.stdout)
-        running = str(data.get("BackendState") or "") == "Running"
-        _TAILSCALE_RUNNING_CACHE["ts"] = now
+    def _cached() -> Optional[bool]:
+        cached_ts = float(_TAILSCALE_RUNNING_CACHE.get("ts") or 0.0)
+        if use_cache and cached_ts > 0.0 and (time.monotonic() - cached_ts) < max_cache_age_sec:
+            return bool(_TAILSCALE_RUNNING_CACHE.get("val"))
+        return None
+
+    hit = _cached()
+    if hit is not None:
+        return hit
+
+    # Serialize refreshes so N parallel probe threads launch ONE `tailscale status`, not N of them.
+    with _TAILSCALE_RUNNING_LOCK:
+        hit = _cached()
+        if hit is not None:
+            return hit
+        running = False
+        try:
+            data = _run_tailscale_status_json(timeout_sec)
+            running = bool(data) and str((data or {}).get("BackendState") or "") == "Running"
+        except Exception:
+            running = False
+        _TAILSCALE_RUNNING_CACHE["ts"] = time.monotonic()
         _TAILSCALE_RUNNING_CACHE["val"] = running
         return running
-    except Exception:
-        _TAILSCALE_RUNNING_CACHE["ts"] = now
-        _TAILSCALE_RUNNING_CACHE["val"] = False
-        return False
 
 
 def query_tailscale_nodes(timeout_sec: float = 2.5) -> List[TailscaleNodeInfo]:
     """Query `tailscale status --json` if Tailscale is installed and running."""
-    ts_bin = find_tailscale_binary()
-    if not ts_bin:
-        return []
     try:
-        proc = subprocess.run(
-            [ts_bin, "status", "--json"],
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-            check=False,
-        )
-        if proc.returncode != 0 or not proc.stdout.strip():
+        data = _run_tailscale_status_json(timeout_sec)
+        if not data:
             return []
-        data = json.loads(proc.stdout)
         if str(data.get("BackendState") or "") not in ("Running", ""):
             return []
         return parse_tailscale_status_json(data)
@@ -536,8 +650,44 @@ def save_fleet_config(config: FleetConfig, path: Optional[Path] = None) -> Path:
     return target
 
 
-def get_local_host_identifiers() -> List[str]:
-    """Gather local hostname and IP identifiers to detect if a fleet entry is the current machine."""
+def _is_ip_literal(value: str) -> bool:
+    """Return True for IPv4/IPv6 literals (optionally with a `%scope` suffix)."""
+    try:
+        ipaddress.ip_address((value or "").strip().split("%", 1)[0])
+        return True
+    except ValueError:
+        return False
+
+
+_LOCAL_IDS_CACHE: Dict[str, Any] = {"ts": 0.0, "ids": None}
+_LOCAL_IDS_LOCK = threading.Lock()
+LOCAL_IDS_CACHE_TTL_SEC = 300.0
+
+
+def get_local_host_identifiers(max_cache_age_sec: float = LOCAL_IDS_CACHE_TTL_SEC) -> List[str]:
+    """Gather local hostname and IP identifiers to detect if a fleet entry is the current machine.
+
+    Cached for `max_cache_age_sec`: one uncached call costs a `scutil` subprocess plus forward and reverse
+    DNS lookups, and `is_self_machine` is called for every machine on every 4-second watcher tick."""
+    if max_cache_age_sec > 0:
+        cached_ids = _LOCAL_IDS_CACHE.get("ids")
+        cached_ts = float(_LOCAL_IDS_CACHE.get("ts") or 0.0)
+        if cached_ids is not None and (time.monotonic() - cached_ts) < max_cache_age_sec:
+            return list(cached_ids)
+    with _LOCAL_IDS_LOCK:
+        if max_cache_age_sec > 0:
+            cached_ids = _LOCAL_IDS_CACHE.get("ids")
+            cached_ts = float(_LOCAL_IDS_CACHE.get("ts") or 0.0)
+            if cached_ids is not None and (time.monotonic() - cached_ts) < max_cache_age_sec:
+                return list(cached_ids)
+        fresh = _collect_local_host_identifiers()
+        _LOCAL_IDS_CACHE["ids"] = list(fresh)
+        _LOCAL_IDS_CACHE["ts"] = time.monotonic()
+        return fresh
+
+
+def _collect_local_host_identifiers() -> List[str]:
+    """Uncached worker for `get_local_host_identifiers`."""
     identifiers = set()
     for val in (
         socket.gethostname(),
@@ -545,10 +695,14 @@ def get_local_host_identifiers() -> List[str]:
         socket.getfqdn(),
     ):
         if val:
-            clean = val.strip().lower()
+            clean = val.strip().lower().rstrip(".")
+            # `getfqdn()` can return a reverse-DNS artifact such as `1.0.0.127.in-addr.arpa`
+            if not clean or clean.endswith(".arpa"):
+                continue
             identifiers.add(clean)
-            identifiers.add(clean.removesuffix(".local"))
-            identifiers.add(clean.split(".")[0])
+            if not _is_ip_literal(clean):
+                identifiers.add(clean.removesuffix(".local"))
+                identifiers.add(clean.split(".")[0])
 
     # On macOS, also check LocalHostName if scutil exists
     if platform.system().lower() == "darwin" and shutil.which("scutil"):
@@ -597,13 +751,16 @@ def is_self_machine(
         for ip in tailscale_self.ips:
             local_ids.add(ip.lower())
 
+    # Never reduce an IP literal to its first octet (`100.85.241.120` -> `100`): every Tailscale peer
+    # would then share the same bogus short label.
     machine_candidates = set()
     machine_candidates.add(machine.id.lower())
     for h in machine.hostnames:
         if h:
             machine_candidates.add(h.lower())
-            machine_candidates.add(h.lower().removesuffix(".local"))
-            machine_candidates.add(h.lower().split(".")[0])
+            if not _is_ip_literal(h):
+                machine_candidates.add(h.lower().removesuffix(".local"))
+                machine_candidates.add(h.lower().split(".")[0])
     if machine.lan_host:
         lh = machine.lan_host.lower()
         machine_candidates.add(lh)
@@ -611,7 +768,8 @@ def is_self_machine(
     if machine.tailscale_host:
         th = machine.tailscale_host.lower()
         machine_candidates.add(th)
-        machine_candidates.add(th.split(".")[0])
+        if not _is_ip_literal(th):
+            machine_candidates.add(th.split(".")[0])
 
     return bool(local_ids.intersection(machine_candidates))
 

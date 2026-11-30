@@ -50,7 +50,7 @@ from remote_fleet.mount import (
     safe_lexical_resolve,
     unmount_sshfs,
 )
-from remote_fleet.transport import FleetTransport
+from remote_fleet.transport import FleetTransport, route_uses_vpn_tunnel
 
 
 SSH_BEGIN_MARKER = "# >>> remote-fleet-ssh >>>"
@@ -199,6 +199,11 @@ def _detect_default_ssh_key(machine: MachineConfig) -> Optional[str]:
     return None
 
 
+def _is_slurm_machine(machine: MachineConfig) -> bool:
+    """True for Slurm cluster login nodes (e.g. `hawk`), which get strict SSH host-key verification."""
+    return "slurm" in {str(tag).strip().lower() for tag in (machine.tags or []) if tag}
+
+
 def build_rclone_sftp_ssh_command(machine: MachineConfig, host: str) -> str:
     """Build `--sftp-ssh` string so rclone uses `/usr/bin/ssh` directly with keepalives."""
     parts = [
@@ -208,7 +213,8 @@ def build_rclone_sftp_ssh_command(machine: MachineConfig, host: str) -> str:
         "-o",
         "ConnectTimeout=5",
         "-o",
-        "StrictHostKeyChecking=accept-new",
+        # A university cluster reached over VPN must match its already-recorded host key; never trust-on-first-use.
+        "StrictHostKeyChecking=yes" if _is_slurm_machine(machine) else "StrictHostKeyChecking=accept-new",
         "-o",
         "ServerAliveInterval=15",
         "-o",
@@ -312,7 +318,9 @@ def _select_verified_rclone_sftp_flags(
         common_sftp_opts.extend(["--sftp-server-command", sftp_server_command])
 
     key_path = _detect_default_ssh_key(machine)
-    if key_path:
+    # rclone's built-in SSH client does NOT verify host keys, so Slurm clusters only use the
+    # `external-ssh` candidate below (`/usr/bin/ssh` with `StrictHostKeyChecking=yes`).
+    if key_path and not _is_slurm_machine(machine):
         native_flags = [
             "--sftp-host",
             host,
@@ -413,6 +421,56 @@ def _daemons_dir() -> Path:
     d = Path.home() / ".cache" / "remote-fleet" / "daemons"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def _remove_tree_in_background(doomed: Path) -> None:
+    """Delete `doomed` with a detached, lowest-priority `rm -rf` so removing a huge tree (an NFS handle
+    cache can hold millions of tiny files) never stalls a mount or the watcher loop."""
+    doomed_str = str(doomed)
+    if os.name != "posix" or not os.path.exists("/bin/rm"):
+        shutil.rmtree(doomed_str, ignore_errors=True)
+        return
+    if os.path.exists("/usr/sbin/taskpolicy"):
+        cmd = ["/usr/sbin/taskpolicy", "-b", "/bin/rm", "-rf", doomed_str]
+    elif os.path.exists("/usr/bin/nice"):
+        cmd = ["/usr/bin/nice", "-n", "19", "/bin/rm", "-rf", doomed_str]
+    else:
+        cmd = ["/bin/rm", "-rf", doomed_str]
+    try:
+        # `sh` backgrounds the delete and exits at once, so the long-running `rm` is adopted by launchd
+        # instead of lingering as an unreaped child (zombie) of the watcher.
+        subprocess.run(
+            ["/bin/sh", "-c", '"$@" >/dev/null 2>&1 &', "rf-bg-rm", *cmd],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+            timeout=10,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        shutil.rmtree(doomed_str, ignore_errors=True)
+
+
+def _reset_nfs_handle_cache(nfs_cache_dir: Path) -> None:
+    """Start a mount with an EMPTY on-disk NFS handle cache.
+
+    `rclone serve nfs --nfs-cache-type disk` writes one small file per path any client ever looked up and
+    never expires them, so the cache of a long-lived mount only grows (11 GB / 2.8 million files were
+    found on this Mac's internal disk). Handles are worthless once their mount is gone: every (re)mount
+    gets a new loopback port and a fresh kernel NFS client state. Only call this while the mount at
+    `nfs_cache_dir` is detached and its daemon is stopped."""
+    if nfs_cache_dir.parent.name != "nfs-handles" or nfs_cache_dir.is_symlink():
+        return
+    try:
+        if not nfs_cache_dir.is_dir() or not any(nfs_cache_dir.iterdir()):
+            return
+        doomed = nfs_cache_dir.with_name(f".trash-{nfs_cache_dir.name}-{uuid.uuid4().hex[:8]}")
+        nfs_cache_dir.rename(doomed)
+    except OSError:
+        return
+    _remove_tree_in_background(doomed)
 
 
 def _allocate_loopback_port() -> int:
@@ -709,6 +767,8 @@ def _mount_sftp_directory(
             nfs_port = _allocate_loopback_port()
             nfs_cache_dir = cache_root / "nfs-handles" / log_stem
             vfs_cache_dir = cache_root / "vfs-cache" / log_stem
+            # The old mount was torn down above, so its handle files are dead weight: start clean.
+            _reset_nfs_handle_cache(nfs_cache_dir)
             nfs_cache_dir.mkdir(parents=True, exist_ok=True)
             vfs_cache_dir.mkdir(parents=True, exist_ok=True)
             log_file = cache_root / f"rclone-{log_stem}.log"
@@ -1473,9 +1533,12 @@ def _mount_posix_container(
         except OSError:
             pass
 
-    # Also auto-mount any non-empty external/data drives on Linux Sparks right inside `~/RemoteComputers/<id>/<slug>`
+    # Also auto-mount any non-empty external/data drives on Linux Sparks right inside `~/RemoteComputers/<id>/<slug>`.
+    # Not on VPN / HPC / Slurm hosts (e.g. `hawk`): there `/data` or `/scratch` are cluster-wide shared
+    # filesystems, not the user's own drives, and the host's own Mount/Unmount launchers manage `Home` only.
     extra_mounted: List[str] = []
-    for ext_root in ping.get("extra_roots") or []:
+    extra_roots = [] if machine.is_opt_in_mount() else (ping.get("extra_roots") or [])
+    for ext_root in extra_roots:
         ext_str = str(ext_root).strip()
         if not ext_str or ext_str == remote_home or ext_str.startswith(remote_home.rstrip("/") + "/"):
             continue
@@ -2970,16 +3033,25 @@ def _cleanup_legacy_nfsmounts(root: Path, raw_root: Optional[Path] = None) -> No
     _kill_orphan_rclone_serve_daemons(live_daemon_pids)
 
 
-def _external_volume_not_ready(target_root: Path) -> Optional[Path]:
+def _external_volume_not_ready(
+    target_root: Path,
+    mount_table: Optional[Dict[str, str]] = None,
+) -> Optional[Path]:
     """On macOS, if `target_root` resides under `/Volumes/<VolName>/...` (e.g. `/Volumes/X10 Pro/...`),
     never call `mkdir` before `diskarbitrationd` mounts `<VolName>` — creating `/Volumes/X10 Pro` early at login
-    would cause macOS to mount the real external SSD at `/Volumes/X10 Pro 1`!"""
+    would cause macOS to mount the real external SSD at `/Volumes/X10 Pro 1`!
+
+    Pass an already-fetched `mount_table` to avoid spawning a second `/sbin/mount` on the same tick."""
     if platform.system().lower() != "darwin":
         return None
     parts = target_root.parts
     if len(parts) >= 3 and parts[0] == "/" and parts[1] == "Volumes":
         vol_dir = Path("/Volumes") / parts[2]
-        if not is_mounted(vol_dir):
+        if mount_table is not None:
+            vol_norm = normalize_mount_path(str(vol_dir))
+            if not any(normalize_mount_path(k) == vol_norm for k in mount_table.keys()):
+                return vol_dir
+        elif not is_mounted(vol_dir):
             return vol_dir
     return None
 
@@ -3347,6 +3419,63 @@ def _is_macos_session_healthy() -> bool:
         return False
 
 
+OPT_IN_CHECK_INTERVAL_SEC = 60.0
+OPT_IN_RETRY_BACKOFF_MIN_SEC = 120.0
+OPT_IN_RETRY_BACKOFF_MAX_SEC = 1800.0
+
+
+def _new_machine_state() -> Dict[str, Any]:
+    return {
+        "fail_count": 0,
+        "consecutive_mount_errors": 0,
+        "next_retry_at": 0.0,
+        "retry_backoff_sec": 0.0,
+        "partial_retry_at": 0.0,
+        "partial_retries_left": 0,
+        "partial_retry_delay": 0.0,
+        "last_status": "unknown",
+        "last_host": "",
+    }
+
+
+def _opt_in_auto_connect_due(
+    machine: MachineConfig,
+    machine_states: Dict[str, Dict[str, Any]],
+    now: float,
+) -> bool:
+    """Gentle auto-connect gate for an UNMOUNTED opt-in host (VPN / HPC / Slurm login node such as `hawk`).
+
+    Returns True only when this tick may spend ONE TCP probe on the host (and, if that answers, one mount
+    attempt). Everything here is cheap and local so an unreachable cluster can never load this Mac:
+    - `"opt_in_only": true` in fleet.json: never (strictly manual, use the host's own launcher).
+    - At most one check per `OPT_IN_CHECK_INTERVAL_SEC`, and none while a failed attempt is backing off.
+    - Hosts tagged `vpn`: only while the OS routes them through a VPN tunnel interface. That is a local
+      routing-table lookup, so NOTHING is sent toward the campus network while the VPN is disconnected.
+    - If the user unmounted it by hand (it was mounted on an earlier tick and the watcher did not detach it),
+      stay out of the way until the VPN session ends.
+    """
+    if machine.opt_in_only:
+        return False
+    st = machine_states.setdefault(machine.id, _new_machine_state())
+    if st.get("last_status") == "mounted":
+        st["last_status"] = "manual_detach"
+        st["opt_in_hold"] = True
+    if now < float(st.get("opt_in_next_check_at") or 0.0):
+        return False
+    st["opt_in_next_check_at"] = now + OPT_IN_CHECK_INTERVAL_SEC
+
+    tags = {str(t).strip().lower() for t in (machine.tags or []) if t}
+    if "vpn" in tags:
+        tunnel_up = route_uses_vpn_tunnel(machine.lan_host or machine.tailscale_host)
+        if tunnel_up is False:
+            st["opt_in_hold"] = False  # VPN session ended: the next session may auto-connect again
+        if tunnel_up is not True:
+            return False
+    if st.get("opt_in_hold"):
+        return False
+    return now >= float(st.get("next_retry_at") or 0.0)
+
+
 def reconcile_mounts_once(
     config: FleetConfig,
     transport: FleetTransport,
@@ -3364,7 +3493,9 @@ def reconcile_mounts_once(
     """Run one zero-SSH-while-idle lifecycle reconciliation tick across all remote machines.
 
     - Steady online: pure TCP port-22 SYN probe ONLY (~1-5ms); ZERO SSH, ZERO SFTP, ZERO HDD spin-ups!
-    - Opt-in VPN / HPC / Slurm nodes (e.g. `hawk`): skipped completely unless currently mounted!
+    - Opt-in VPN / HPC / Slurm nodes (e.g. `hawk`): while unmounted they are only considered once a minute,
+      and VPN-tagged ones only while the VPN tunnel is actually up (see `_opt_in_auto_connect_due`), so
+      they auto-connect when the VPN connects yet cost nothing and send nothing while it is down.
     - Machine goes offline/reboots: after `offline_fail_threshold` (3) consecutive TCP failures (~6-8s,
       immune to transient Wi-Fi/mDNS blips yet faster than macOS's 12s disconnect banner), cleanly detaches
       ALL mounts via DiskArbitration and stops `rclone` daemons while preserving permanent APFS containers.
@@ -3375,7 +3506,8 @@ def reconcile_mounts_once(
     """
     _ = from_login_app
     now = time.monotonic() if now_mono is None else float(now_mono)
-    unready_vol = _external_volume_not_ready(root)
+    mount_table = get_macos_mount_table()
+    unready_vol = _external_volume_not_ready(root, mount_table=mount_table)
     if unready_vol is not None:
         return {
             "ok": True,
@@ -3388,7 +3520,6 @@ def reconcile_mounts_once(
     if not all_remote:
         return {"ok": True, "actions": [], "needs_fast_recheck": False}
 
-    mount_table = get_macos_mount_table()
     active_by_id: Dict[str, bool] = {}
     daemons_by_id: Dict[str, List[Tuple[str, Path, Dict[str, Any]]]] = {}
     remote_machines: List[MachineConfig] = []
@@ -3397,9 +3528,11 @@ def reconcile_mounts_once(
         cdir = safe_lexical_resolve(root / m.id)
         dmetas = _get_machine_daemon_metas(m.id, cdir)
         hmounts = _machine_has_active_mounts(m.id, cdir, mount_table=mount_table)
-        # Skip VPN/HPC/Slurm login hosts (e.g. `hawk`) completely unless the user explicitly mounted them!
+        # Unmounted VPN/HPC/Slurm login hosts (e.g. `hawk`) are not probed like LAN machines: they only join
+        # a tick when the gentle auto-connect gate says the VPN is up and a check is due.
         if m.is_opt_in_mount() and not hmounts and not dmetas:
-            continue
+            if not _opt_in_auto_connect_due(m, machine_states, now):
+                continue
         active_by_id[m.id] = hmounts
         daemons_by_id[m.id] = dmetas
         remote_machines.append(m)
@@ -3453,20 +3586,7 @@ def reconcile_mounts_once(
     for m in remote_machines:
         container_dir = safe_lexical_resolve(root / m.id)
         ep = ep_map[m.id]
-        st = machine_states.setdefault(
-            m.id,
-            {
-                "fail_count": 0,
-                "consecutive_mount_errors": 0,
-                "next_retry_at": 0.0,
-                "retry_backoff_sec": 0.0,
-                "partial_retry_at": 0.0,
-                "partial_retries_left": 0,
-                "partial_retry_delay": 0.0,
-                "last_status": "unknown",
-                "last_host": "",
-            },
-        )
+        st = machine_states.setdefault(m.id, _new_machine_state())
         daemon_metas = daemons_by_id[m.id]
         has_mounts = active_by_id[m.id]
 
@@ -3476,6 +3596,12 @@ def reconcile_mounts_once(
                 if locked:
                     unmount_machine_mounts(m.id, container_dir)
                     daemon_metas = []
+            if m.is_opt_in_mount() and st.get("last_status") == "mounted":
+                # The user ejected an opt-in host (e.g. `hawk`) by hand: do not immediately mount it again.
+                st["last_status"] = "manual_detach"
+                st["opt_in_hold"] = True
+                st["opt_in_next_check_at"] = now + OPT_IN_CHECK_INTERVAL_SEC
+                continue
 
         # CASE 1: Currently MOUNTED & TCP REACHABLE
         if has_mounts and ep.reachable:
@@ -3678,6 +3804,13 @@ def reconcile_mounts_once(
                     prev_b = float(st.get("retry_backoff_sec") or 0.0)
                     if res.get("permission_denied"):
                         next_b = 600.0
+                    elif m.is_opt_in_mount():
+                        # Be a polite guest on a shared cluster login node: 2 min, 4, 8, ... capped at 30 min.
+                        next_b = (
+                            OPT_IN_RETRY_BACKOFF_MIN_SEC
+                            if prev_b <= 0
+                            else min(OPT_IN_RETRY_BACKOFF_MAX_SEC, prev_b * 2.0)
+                        )
                     elif err_cnt >= 5:
                         next_b = 600.0
                     else:
@@ -3709,10 +3842,14 @@ def reconcile_mounts_once(
         st["last_status"] = "offline"
 
     if detached_any:
-        try:
-            cleanup_remote_fleet_cache()
-        except Exception:
-            pass
+        # Hold the mount lock: cleanup deletes caches of "non-live" mounts and must never race a manual
+        # `fleet mount-all` that is in the middle of starting a daemon for one of them.
+        with _try_acquire_mount_lock() as locked:
+            if locked:
+                try:
+                    cleanup_remote_fleet_cache()
+                except Exception:
+                    pass
 
     if finder_refresh_paths:
         _refresh_finder_paths(finder_refresh_paths)

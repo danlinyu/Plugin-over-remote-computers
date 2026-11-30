@@ -406,7 +406,7 @@ class TestTransportAndOps(unittest.TestCase):
             return tramp
 
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
+            tmp_path = Path(tmp).resolve()  # resolve: macOS temp dirs live behind the /var -> /private/var symlink
             cfg_dir = tmp_path / "cfg"
             wsl_fs = tmp_path / "fake_wsl_home"
             proj_dir = wsl_fs / "work" / "sim"

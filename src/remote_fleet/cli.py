@@ -18,6 +18,7 @@ from remote_fleet.config import (
     FleetConfig,
     MachineConfig,
     default_home_fleet_config,
+    ensure_macos_tailscale_cli_shim,
     find_tailscale_binary,
     get_config_path,
     load_active_project,
@@ -1011,6 +1012,8 @@ def cmd_watch_mounts(args: argparse.Namespace) -> int:
 
 def cmd_setup_mac(args: argparse.Namespace) -> int:
     print("=== Step 1/4: Discovering Tailscale peers (if active) & loading fleet config ===")
+    # Repair a `~/.local/bin/tailscale` symlink left by older versions (it crashes Tailscale on every call)
+    ensure_macos_tailscale_cli_shim(create_if_missing=False)
     ts_nodes = query_tailscale_nodes()
     cfg, ts_self = load_fleet_config(include_tailscale=False)
     if ts_nodes:

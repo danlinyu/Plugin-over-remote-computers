@@ -18,6 +18,9 @@ description: Browse folders, pick or create a project directory, edit files, acc
 3. **Keep heavy calculations off the Mac**:
    - Use `fleet_run_command` for quick commands (`git`, `pytest`, `nvidia-smi`, environment setup) on the target computer.
    - Use `fleet_start_job`, `fleet_job_status`, and `fleet_stop_job` for heavy or long-running training/calculation jobs on the PC or Sparks so the job runs detached in the background and never slows down or times out the harness on the Mac.
+4. **Slurm clusters (machines tagged `slurm`, e.g. `hawk`) are different**:
+   - Their SSH host is a shared login node. `fleet_start_job` is refused there (`error_code: scheduler_required`); never work around it with a long `fleet_run_command`.
+   - Run computation through the scheduler (`sbatch`, or `salloc` + `srun`; for Hawk use `~/Hawk/hawk.py submit`). File tools and short inspections (`squeue`, `ls`) are fine.
 
 ## CLI Fallback (`fleet`)
 

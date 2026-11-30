@@ -25,6 +25,7 @@ from remote_fleet.config import (
     FleetConfig,
     MachineConfig,
     TailscaleNodeInfo,
+    _is_ip_literal,
     format_wsl_path,
     get_registered_wsl_mounts,
     is_local_tailscale_running,
@@ -773,6 +774,69 @@ def _run_local_worker(req: Dict[str, Any]) -> Dict[str, Any]:
     return ns["handle"](req)
 
 
+_TUNNEL_INTERFACE_PREFIXES = ("utun", "tun", "tap", "ipsec", "ppp", "wg", "gpd")
+_PROBE_THREAD_STATE = threading.local()
+
+
+def _bounded_resolve_ipv4(host: str, hard_cap_s: float = 2.0) -> Optional[str]:
+    """Resolve `host` to one IPv4 address on a daemon thread so a stalled resolver never blocks the caller."""
+    target = (host or "").strip()
+    if not target:
+        return None
+    if _is_ip_literal(target):
+        return target
+    out: Dict[str, str] = {}
+
+    def _worker() -> None:
+        try:
+            for info in socket.getaddrinfo(target, None, socket.AF_INET, socket.SOCK_STREAM):
+                out["ip"] = str(info[4][0])
+                return
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    t.join(timeout=max(0.2, hard_cap_s))
+    return out.get("ip")
+
+
+def route_interface_for_host(host: str, timeout_sec: float = 2.0) -> Optional[str]:
+    """Return the name of the network interface the OS would use to reach `host`, or None if unknown.
+
+    Purely local (`route -n get` / `ip route get`): sends NO packets to `host`."""
+    ip = _bounded_resolve_ipv4(host, hard_cap_s=timeout_sec)
+    if not ip:
+        return None
+    system = platform.system().lower()
+    if system == "darwin" and os.path.exists("/sbin/route"):
+        cmd, pattern = ["/sbin/route", "-n", "get", ip], r"^\s*interface:\s*(\S+)"
+    elif system == "linux" and shutil.which("ip"):
+        cmd, pattern = ["ip", "route", "get", ip], r"\bdev\s+(\S+)"
+    else:
+        return None
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec, check=False)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if proc.returncode != 0:
+        return None
+    m = re.search(pattern, proc.stdout or "", re.MULTILINE)
+    return m.group(1) if m else None
+
+
+def route_uses_vpn_tunnel(host: str, timeout_sec: float = 2.0) -> Optional[bool]:
+    """Return True if traffic to `host` leaves through a VPN tunnel interface (`utun*`, `ppp*`, ...),
+    False if it leaves through a normal interface (VPN disconnected), or None if that cannot be determined.
+
+    Lets the watcher know a VPN-gated host (e.g. `hawk`) is worth probing WITHOUT sending a single packet
+    toward the campus network while the VPN is down."""
+    iface = route_interface_for_host(host, timeout_sec=timeout_sec)
+    if not iface:
+        return None
+    return iface.lower().startswith(_TUNNEL_INTERFACE_PREFIXES)
+
+
 class FleetTransport:
     """Manages LAN/Tailscale endpoint probing, local execution, and SSH remote execution."""
 
@@ -786,6 +850,11 @@ class FleetTransport:
         self.tailscale_self = tailscale_self
         self.endpoint_cache_ttl_sec = endpoint_cache_ttl_sec
         self._endpoint_cache: Dict[str, Tuple[float, EndpointStatus]] = {}
+        # (hostname, port) -> (monotonic timestamp, address that last answered); see `_tcp_probe_sticky`
+        self.addr_cache_ttl_sec = 120.0
+        self._addr_cache: Dict[Tuple[str, int], Tuple[float, str]] = {}
+        # machine id -> (transport, host) of the candidate that answered the last fast probe
+        self._last_good_candidate: Dict[str, Tuple[str, str]] = {}
 
     def _ssh_binary(self) -> str:
         return os.environ.get("REMOTE_FLEET_SSH_BIN") or shutil.which("ssh") or "ssh"
@@ -796,11 +865,48 @@ class FleetTransport:
             return False, None, "empty host"
         start = time.monotonic()
         try:
-            with socket.create_connection((host, port), timeout=timeout_sec):
+            with socket.create_connection((host, port), timeout=timeout_sec) as sock:
                 elapsed_ms = (time.monotonic() - start) * 1000.0
+                try:
+                    peer = sock.getpeername()
+                    peer_ip = str(peer[0])
+                    # IPv6 link-local peers (`fe80::...`, what `.local` names often resolve to first) are only
+                    # reachable again with their interface scope attached.
+                    if sock.family == socket.AF_INET6 and "%" not in peer_ip and len(peer) >= 4 and peer[3]:
+                        peer_ip = f"{peer_ip}%{peer[3]}"
+                    if sock.family in (socket.AF_INET, socket.AF_INET6):
+                        _PROBE_THREAD_STATE.peer_ip = peer_ip
+                except Exception:
+                    pass
                 return True, elapsed_ms, ""
         except Exception as exc:
             return False, None, str(exc)
+
+    def _tcp_probe_sticky(self, host: str, port: int, timeout_sec: float) -> Tuple[bool, Optional[float], str]:
+        """`_tcp_probe` that re-uses the address which last answered for a HOSTNAME.
+
+        The watcher probes every machine every few seconds. Resolving `spark01.local` / `danlin-hud.local`
+        on each of those ticks costs an mDNS A + AAAA query (and a burst of `mDNSResponder` log lines) every
+        time, so while a host keeps answering we connect straight to its last known address and only go back
+        to name resolution when that address stops answering or the entry is older than `addr_cache_ttl_sec`
+        (so a DHCP move is still picked up)."""
+        if not host or _is_ip_literal(host):
+            return self._tcp_probe(host, port, timeout_sec)
+        key = (host.lower(), int(port))
+        cached = self._addr_cache.get(key)
+        if cached is not None:
+            if (time.monotonic() - cached[0]) < self.addr_cache_ttl_sec:
+                ok, latency_ms, err = self._tcp_probe(cached[1], port, min(timeout_sec, 0.4))
+                if ok:
+                    return ok, latency_ms, err
+            self._addr_cache.pop(key, None)
+        _PROBE_THREAD_STATE.peer_ip = None
+        ok, latency_ms, err = self._tcp_probe(host, port, timeout_sec)
+        if ok:
+            peer_ip = getattr(_PROBE_THREAD_STATE, "peer_ip", None)
+            if peer_ip:
+                self._addr_cache[key] = (time.monotonic(), str(peer_ip))
+        return ok, latency_ms, err
 
     def resolve_endpoint(
         self, machine: MachineConfig, force_refresh: bool = False
@@ -935,7 +1041,7 @@ class FleetTransport:
         outcome: Dict[str, Tuple[bool, Optional[float], str]] = {}
 
         def _worker() -> None:
-            outcome["res"] = self._tcp_probe(host, port, timeout_s)
+            outcome["res"] = self._tcp_probe_sticky(host, port, timeout_s)
 
         t = threading.Thread(target=_worker, daemon=True)
         t.start()
@@ -1031,7 +1137,33 @@ class FleetTransport:
                 error="; ".join(errors) if errors else "No LAN or Tailscale host configured",
             )
 
-        now = time.time()
+        # `_endpoint_cache` ages are compared against `time.monotonic()` in `resolve_endpoint`
+        now = time.monotonic()
+
+        # 0. Stickiest path: the LAN candidate that answered last time. When the configured primary went
+        #    stale (e.g. the PC's DHCP address moved and only its mDNS alias `danlin-hud.local` still
+        #    answers), re-trying the dead primary first would burn its full timeout on EVERY tick.
+        last_good = self._last_good_candidate.get(machine.id)
+        if last_good is not None and last_good[0] == "lan" and last_good != candidates[0][:2]:
+            match = next((c for c in candidates if c[:2] == last_good), None)
+            if match is not None:
+                g_tname, g_host, g_timeout = match
+                # Keep this shortcut cheap (a LAN host answers in milliseconds): if it misses, the full
+                # sequence below still runs, so a machine that just went offline is detected just as fast.
+                ok, latency_ms, err = self._bounded_tcp_probe(g_host, machine.port, min(g_timeout, 0.4), 0.5)
+                if ok:
+                    ep = EndpointStatus(
+                        machine_id=machine.id,
+                        transport=g_tname,
+                        host=g_host,
+                        port=machine.port,
+                        reachable=True,
+                        latency_ms=latency_ms,
+                    )
+                    self._endpoint_cache[machine.id] = (now, ep)
+                    return ep
+            self._last_good_candidate.pop(machine.id, None)
+
         # 1. Fast path: probe primary candidate first (~1-5ms when machine is online on LAN!)
         p_tname, p_host, p_timeout = candidates[0]
         p_cap = p_timeout + (0.4 if p_host.lower().endswith(".local") else 0.25)
@@ -1046,6 +1178,7 @@ class FleetTransport:
                 latency_ms=latency_ms,
             )
             self._endpoint_cache[machine.id] = (now, ep)
+            self._last_good_candidate[machine.id] = (p_tname, p_host)
             return ep
         errors.append(f"{p_tname}({p_host}:{machine.port}): {err}")
 
@@ -1056,7 +1189,7 @@ class FleetTransport:
             threads: List[threading.Thread] = []
 
             def _run_one(idx: int, h: str, to_s: float) -> None:
-                results[idx] = self._tcp_probe(h, machine.port, to_s)
+                results[idx] = self._tcp_probe_sticky(h, machine.port, to_s)
 
             for idx, (_tn, h, to_s) in enumerate(remaining):
                 th = threading.Thread(target=_run_one, args=(idx, h, to_s), daemon=True)
@@ -1082,6 +1215,7 @@ class FleetTransport:
                         latency_ms=res[1],
                     )
                     self._endpoint_cache[machine.id] = (now, ep)
+                    self._last_good_candidate[machine.id] = (tn, h)
                     return ep
                 err_txt = res[2] if res else "timed out"
                 errors.append(f"{tn}({h}:{machine.port}): {err_txt}")
@@ -1407,6 +1541,18 @@ class FleetTransport:
         self, machine: MachineConfig, req: Dict[str, Any], timeout_sec: int = 30
     ) -> Dict[str, Any]:
         """Execute a structured filesystem/project operation on `machine` (local or remote SSH)."""
+        # Slurm clusters (e.g. `hawk`): the SSH host is a shared LOGIN node. Never launch detached compute
+        # there; file operations and quick commands stay available, heavy work must go through the scheduler.
+        if req.get("op") == "start_job" and "slurm" in {str(tag).strip().lower() for tag in (machine.tags or [])}:
+            return {
+                "ok": False,
+                "error_code": "scheduler_required",
+                "error": (
+                    f"Machine '{machine.id}' requires Slurm allocations. "
+                    "Use ~/Hawk/hawk.py submit or sbatch/salloc with srun; "
+                    "detached jobs on the cluster login host are disabled."
+                ),
+            }
         ep = self.resolve_endpoint(machine)
         if ep.transport == "local":
             res = _run_local_worker(req)

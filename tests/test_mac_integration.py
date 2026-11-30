@@ -1282,7 +1282,7 @@ class TestMacIntegration(unittest.TestCase):
         )
 
         with tempfile.TemporaryDirectory() as tmp:
-            fake_home = Path(tmp) / "home"
+            fake_home = Path(tmp).resolve() / "home"  # resolve: macOS temp dirs live behind the /var -> /private/var symlink
             fake_home.mkdir()
             vol_target = Path(tmp) / "fake_x10" / "RemoteComputers"
             vol_target.mkdir(parents=True)
@@ -2069,7 +2069,7 @@ class TestMacIntegration(unittest.TestCase):
            prunes child `mounts.json` entries, and NEVER deletes the permanent APFS `pc/` container inode.
         2) `mount_single_machine_root` automatically detaches stale mounts when `pc` is unreachable.
         3) `reconcile_mounts_once`:
-           - Skips VPN/HPC/Slurm opt-in login hosts (`hawk`) completely unless currently mounted!
+           - Never probes VPN/HPC/Slurm opt-in login hosts (`hawk`) while their VPN tunnel is down!
            - Steady online -> ZERO SSH, ZERO mount calls, ZERO `_probe_mount_health`.
            - PC goes offline -> fails #1 and #2 trigger `needs_fast_recheck=True` (immune to Wi-Fi/mDNS blips);
              fail #3 IMMEDIATELY detaches ALL PC mounts cleanly!
@@ -2297,10 +2297,13 @@ class TestMacIntegration(unittest.TestCase):
                     patch("remote_fleet.mac_integration._refresh_finder_paths", side_effect=lambda ps: refreshed.append(list(ps))),
                     patch("remote_fleet.mac_integration.cleanup_remote_fleet_cache", return_value={"removed_count": 0}),
                     patch("remote_fleet.mac_integration.time.sleep", return_value=None),
+                    # Montclair VPN disconnected for this whole scenario -> `hawk` must never be probed
+                    patch("remote_fleet.mac_integration.route_uses_vpn_tunnel", return_value=False),
                     patch.object(tr, "fast_probe_all_endpoints", side_effect=fake_fast_probe_all),
                     patch.object(tr, "resolve_endpoint", side_effect=lambda m, **kw: current_ep["ep"]),
                 ):
-                    # Tick A: Steady online -> ZERO mount calls, ZERO `_probe_mount_health`, and `hawk` is NEVER probed!
+                    # Tick A: Steady online -> ZERO mount calls, ZERO `_probe_mount_health`, and `hawk` is NEVER probed
+                    # while its VPN is down!
                     t_a = reconcile_mounts_once(cfg, tr, root, root, states, now_mono=100.0, force_health_check=False)
                     self.assertEqual(t_a["actions"], [])
                     self.assertFalse(t_a["needs_fast_recheck"])
