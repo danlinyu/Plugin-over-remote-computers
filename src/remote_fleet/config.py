@@ -774,6 +774,23 @@ def is_self_machine(
     return bool(local_ids.intersection(machine_candidates))
 
 
+def ssh_host_key_alias(machine: MachineConfig, host: str) -> Optional[str]:
+    """Return the `known_hosts` name to verify `machine`'s SSH host key against when connecting to `host`,
+    or None when `host` already is that name.
+
+    A machine is reached through several addresses over time: its configured LAN name/IP, an mDNS alias
+    after a DHCP move, its Tailscale address. Keying `known_hosts` by whichever address is in use makes a
+    healthy machine fail with "REMOTE HOST IDENTIFICATION HAS CHANGED" as soon as one of those names is
+    already taken by something else (e.g. the PC's WSL sshd on port 2222 remembered as `danlin-hud.local`
+    by another tool), and tempts people into switching host-key checking off. The identity of a machine is
+    its key, not its current address, so always verify against the configured primary host."""
+    primary = (machine.lan_host or machine.tailscale_host or "").strip()
+    current = (host or "").strip()
+    if primary and current and current.lower() != primary.lower():
+        return primary
+    return None
+
+
 def _safe_lexical_path(raw: str) -> Path:
     """Resolve parent directory symlinks without calling `lstat` on the leaf mountpoint itself."""
     expanded = Path(os.path.abspath(os.path.expanduser(raw)))

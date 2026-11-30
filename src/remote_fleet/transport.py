@@ -33,6 +33,7 @@ from remote_fleet.config import (
     is_tailscale_only_host,
     parse_wsl_path,
     resolve_windows_wsl_drive_alias,
+    ssh_host_key_alias,
 )
 
 
@@ -1229,6 +1230,9 @@ class FleetTransport:
         elif os.name == "posix" and not os.environ.get("REMOTE_FLEET_SSH_BIN"):
             args.extend(["-o", "ControlMaster=no", "-o", "ControlPath=none"])
 
+        key_alias = ssh_host_key_alias(machine, host)
+        if key_alias:
+            args.extend(["-o", f"HostKeyAlias={key_alias}"])
         if machine.port and machine.port != 22:
             args.extend(["-p", str(machine.port)])
         if machine.ssh_identity_file:

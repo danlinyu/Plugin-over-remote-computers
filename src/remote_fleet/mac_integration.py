@@ -41,6 +41,7 @@ from remote_fleet.config import (
     load_mounts_registry,
     parse_wsl_path,
     save_mounts_registry,
+    ssh_host_key_alias,
 )
 from remote_fleet.mount import (
     get_macos_mount_table,
@@ -222,6 +223,9 @@ def build_rclone_sftp_ssh_command(machine: MachineConfig, host: str) -> str:
         "-o",
         "TCPKeepAlive=yes",
     ]
+    key_alias = ssh_host_key_alias(machine, host)
+    if key_alias:
+        parts.extend(["-o", f"HostKeyAlias={key_alias}"])
     if machine.port and machine.port != 22:
         parts.extend(["-p", str(machine.port)])
     key_path = _detect_default_ssh_key(machine)
@@ -1893,16 +1897,17 @@ def _parse_sftp_windows_batch_output(stdout: str, default_user: str = "") -> Tup
     return remote_home, discovered_letters
 
 
-def _is_private_or_mdns_host(host: str) -> bool:
-    """Return True if `host` is a private RFC1918/Tailscale IP, `.local` mDNS host, or single-label LAN hostname."""
-    h = (host or "").strip().lower()
-    if not h:
-        return False
-    if h.endswith(".local") or "." not in h:
-        return True
-    if re.match(r"^(10\.|192\.168\.|100\.|127\.|172\.(1[6-9]|2\d|3[01])\.)", h):
-        return True
-    return False
+def _verified_host_key_opts(machine: MachineConfig, host: str) -> List[str]:
+    """OpenSSH options that keep host-key verification ON for `machine` whichever address reaches it.
+
+    Trust-on-first-use for a machine never seen before, and a changed key is always refused. The key is
+    looked up under the machine's configured primary host (`ssh_host_key_alias`), so an address-level
+    collision in `known_hosts` can no longer be "fixed" by turning verification off."""
+    opts = ["-o", "StrictHostKeyChecking=accept-new"]
+    alias = ssh_host_key_alias(machine, host)
+    if alias:
+        opts.extend(["-o", f"HostKeyAlias={alias}"])
+    return opts
 
 
 def _discover_windows_via_pure_sftp(
@@ -1917,7 +1922,6 @@ def _discover_windows_via_pure_sftp(
     """
     sftp_bin = shutil.which("sftp") or ("/usr/bin/sftp" if os.path.exists("/usr/bin/sftp") else None)
     if sftp_bin:
-        strict_opt = "no" if _is_private_or_mdns_host(host) else "accept-new"
         cmd = [
             sftp_bin,
             "-F",
@@ -1927,15 +1931,12 @@ def _discover_windows_via_pure_sftp(
             "BatchMode=yes",
             "-o",
             "ConnectTimeout=4",
-            "-o",
-            f"StrictHostKeyChecking={strict_opt}",
+            *_verified_host_key_opts(machine, host),
             "-o",
             "ControlMaster=no",
             "-o",
             "ControlPath=none",
         ]
-        if strict_opt == "no":
-            cmd.extend(["-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR"])
         if machine.port and machine.port != 22:
             cmd.extend(["-P", str(machine.port)])
         key_path = _detect_default_ssh_key(machine)
@@ -2210,7 +2211,6 @@ def _build_direct_windows_ssh_cmd(machine: MachineConfig, host: str) -> Optional
     ssh_bin = shutil.which("ssh") or ("/usr/bin/ssh" if os.path.exists("/usr/bin/ssh") else None)
     if not ssh_bin:
         return None
-    strict_opt = "no" if _is_private_or_mdns_host(host) else "accept-new"
     cmd = [
         ssh_bin,
         "-F",
@@ -2220,16 +2220,13 @@ def _build_direct_windows_ssh_cmd(machine: MachineConfig, host: str) -> Optional
         "BatchMode=yes",
         "-o",
         "ConnectTimeout=4",
-        "-o",
-        f"StrictHostKeyChecking={strict_opt}",
+        *_verified_host_key_opts(machine, host),
         "-o",
         "ControlMaster=no",
         "-o",
         "ControlPath=none",
         "-T",
     ]
-    if strict_opt == "no":
-        cmd.extend(["-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR"])
     if machine.port and machine.port != 22:
         cmd.extend(["-p", str(machine.port)])
     key_path = _detect_default_ssh_key(machine)
