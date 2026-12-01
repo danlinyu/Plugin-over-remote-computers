@@ -6,6 +6,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import difflib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import re
 import shlex
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -786,6 +788,72 @@ def _run_local_worker(req: Dict[str, Any]) -> Dict[str, Any]:
 
 _PROBE_THREAD_STATE = threading.local()
 
+# Watcher liveness by ping. A TCP probe of port 22 is a real connection to the machine's sshd: it forks a process
+# there (a whole new `sshd.exe` on Windows) and logs "Connection closed by ..." - on every 4 s watcher tick, about
+# 13-22 thousand times a day per machine. Once an address has answered both the TCP probe and an ICMP echo, the
+# watcher pings it instead. A missed ping is never trusted on its own (the TCP sequence still decides), and the
+# TCP probe still runs every `ICMP_REVALIDATE_SEC`, so a machine whose sshd died while it still answers pings is
+# noticed within that time.
+ICMP_TIMEOUT_SEC = 0.5
+ICMP_REVALIDATE_SEC = 600.0
+_ICMP_STATE: Dict[str, Optional[bool]] = {"supported": None}  # False once this OS refuses unprivileged ICMP sockets
+
+
+def _inet_checksum(data: bytes) -> int:
+    if len(data) % 2:
+        data += b"\0"
+    total = sum(struct.unpack(f"!{len(data) // 2}H", data))
+    total = (total >> 16) + (total & 0xFFFF)
+    total += total >> 16
+    return ~total & 0xFFFF
+
+
+def _pingable_ipv4(addr: Optional[str]) -> Optional[str]:
+    """`addr` if it is a unicast IPv4 address worth pinging (never loopback, link-local or multicast)."""
+    try:
+        ip = ipaddress.IPv4Address(str(addr or "").strip())
+    except ValueError:
+        return None
+    if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+        return None
+    return str(ip)
+
+
+def _icmp_echo(ipv4: str, timeout_sec: float = ICMP_TIMEOUT_SEC) -> Tuple[bool, Optional[float]]:
+    """Send one ICMP echo request to `ipv4` from an unprivileged datagram socket (macOS allows these without
+    root; Linux only inside `net.ipv4.ping_group_range`). Returns (answered, round-trip ms) and never raises."""
+    if _ICMP_STATE["supported"] is False:
+        return False, None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_ICMP)
+    except OSError:
+        _ICMP_STATE["supported"] = False
+        return False, None
+    try:
+        token = os.urandom(8)
+        ident, seq = struct.unpack("!HH", os.urandom(4))
+        header = struct.pack("!BBHHH", 8, 0, 0, ident, seq)
+        packet = struct.pack("!BBHHH", 8, 0, _inet_checksum(header + token), ident, seq) + token
+        sock.connect((ipv4, 0))  # only replies from this address reach the socket
+        start = time.monotonic()
+        deadline = start + max(0.05, float(timeout_sec))
+        sock.send(packet)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False, None
+            sock.settimeout(remaining)
+            data = sock.recv(512)
+            if len(data) >= 20 and data[0] >> 4 == 4:  # macOS hands back the IP header as well
+                data = data[(data[0] & 0x0F) * 4:]
+            # type 0 = echo reply; match our random payload (Linux rewrites the identifier)
+            if len(data) >= 16 and data[0] == 0 and data[8:16] == token:
+                return True, (time.monotonic() - start) * 1000.0
+    except OSError:  # timeout, host or network unreachable, ...
+        return False, None
+    finally:
+        sock.close()
+
 
 class FleetTransport:
     """Manages LAN/Tailscale endpoint probing, local execution, and SSH remote execution."""
@@ -805,6 +873,11 @@ class FleetTransport:
         self._addr_cache: Dict[Tuple[str, int], Tuple[float, str]] = {}
         # machine id -> (transport, host) of the candidate that answered the last fast probe
         self._last_good_candidate: Dict[str, Tuple[str, str]] = {}
+        # (host, port) -> IPv4 address a real TCP connection reached last (set only by a real socket)
+        self._peer_ip: Dict[Tuple[str, int], str] = {}
+        # (transport, host) -> (IPv4 that answers ping, monotonic time the TCP probe last confirmed it)
+        self.icmp_revalidate_sec = ICMP_REVALIDATE_SEC
+        self._icmp_ok: Dict[Tuple[str, str], Tuple[str, float]] = {}
 
     def _ssh_binary(self) -> str:
         return os.environ.get("REMOTE_FLEET_SSH_BIN") or shutil.which("ssh") or "ssh"
@@ -840,23 +913,72 @@ class FleetTransport:
         time, so while a host keeps answering we connect straight to its last known address and only go back
         to name resolution when that address stops answering or the entry is older than `addr_cache_ttl_sec`
         (so a DHCP move is still picked up)."""
+        key = ((host or "").lower(), int(port))
+
+        def _note_peer() -> Optional[str]:
+            # Only a real socket sets the thread's peer address (see `_tcp_probe`)
+            peer = getattr(_PROBE_THREAD_STATE, "peer_ip", None)
+            if peer:
+                self._peer_ip[key] = str(peer)
+            return peer
+
+        _PROBE_THREAD_STATE.peer_ip = None
         if not host or _is_ip_literal(host):
-            return self._tcp_probe(host, port, timeout_sec)
-        key = (host.lower(), int(port))
+            ok, latency_ms, err = self._tcp_probe(host, port, timeout_sec)
+            if ok:
+                _note_peer()
+            return ok, latency_ms, err
         cached = self._addr_cache.get(key)
         if cached is not None:
             if (time.monotonic() - cached[0]) < self.addr_cache_ttl_sec:
                 ok, latency_ms, err = self._tcp_probe(cached[1], port, min(timeout_sec, 0.4))
                 if ok:
+                    _note_peer()
                     return ok, latency_ms, err
             self._addr_cache.pop(key, None)
         _PROBE_THREAD_STATE.peer_ip = None
         ok, latency_ms, err = self._tcp_probe(host, port, timeout_sec)
         if ok:
-            peer_ip = getattr(_PROBE_THREAD_STATE, "peer_ip", None)
+            peer_ip = _note_peer()
             if peer_ip:
                 self._addr_cache[key] = (time.monotonic(), str(peer_ip))
         return ok, latency_ms, err
+
+    def _learn_icmp(self, tname: str, host: str, port: int, now: float) -> None:
+        """After the TCP probe of (`tname`, `host`) succeeded: remember whether its address answers ping."""
+        cand = (tname, host)
+        current = self._icmp_ok.get(cand)
+        if current is not None and (now - current[1]) < self.icmp_revalidate_sec:
+            return
+        ip = _pingable_ipv4(self._peer_ip.get((host.lower(), int(port))))
+        if ip is not None and _icmp_echo(ip)[0]:
+            self._icmp_ok[cand] = (ip, now)
+        else:
+            self._icmp_ok.pop(cand, None)
+
+    def _ping_last_good(self, machine: MachineConfig, now: float) -> Optional[EndpointStatus]:
+        """The machine is up if the candidate that answered last time still answers ping; None = run TCP."""
+        cand = self._last_good_candidate.get(machine.id)
+        learned = self._icmp_ok.get(cand) if cand is not None else None
+        if cand is None or learned is None:
+            return None
+        ip, confirmed_at = learned
+        if (now - confirmed_at) >= self.icmp_revalidate_sec:
+            return None  # time for a real TCP probe (it confirms sshd and re-learns the address)
+        answered, latency_ms = _icmp_echo(ip)
+        if not answered:
+            self._icmp_ok.pop(cand, None)  # never trusted alone: the TCP sequence decides from here
+            return None
+        ep = EndpointStatus(
+            machine_id=machine.id,
+            transport=cand[0],
+            host=cand[1],
+            port=machine.port,
+            reachable=True,
+            latency_ms=latency_ms,
+        )
+        self._endpoint_cache[machine.id] = (now, ep)
+        return ep
 
     def resolve_endpoint(
         self, machine: MachineConfig, force_refresh: bool = False
@@ -1090,6 +1212,13 @@ class FleetTransport:
         # `_endpoint_cache` ages are compared against `time.monotonic()` in `resolve_endpoint`
         now = time.monotonic()
 
+        # 00. Ping the candidate that answered last time, if its address is known to answer pings: no
+        #     connection to the machine's sshd at all. A missed ping falls through to the TCP sequence.
+        if any(c[:2] == self._last_good_candidate.get(machine.id) for c in candidates):
+            pinged = self._ping_last_good(machine, now)
+            if pinged is not None:
+                return pinged
+
         # 0. Stickiest path: the LAN candidate that answered last time. When the configured primary went
         #    stale (e.g. the PC's DHCP address moved and only its mDNS alias `danlin-hud.local` still
         #    answers), re-trying the dead primary first would burn its full timeout on EVERY tick.
@@ -1111,6 +1240,7 @@ class FleetTransport:
                         latency_ms=latency_ms,
                     )
                     self._endpoint_cache[machine.id] = (now, ep)
+                    self._learn_icmp(g_tname, g_host, machine.port, now)
                     return ep
             self._last_good_candidate.pop(machine.id, None)
 
@@ -1129,6 +1259,7 @@ class FleetTransport:
             )
             self._endpoint_cache[machine.id] = (now, ep)
             self._last_good_candidate[machine.id] = (p_tname, p_host)
+            self._learn_icmp(p_tname, p_host, machine.port, now)
             return ep
         errors.append(f"{p_tname}({p_host}:{machine.port}): {err}")
 
@@ -1166,6 +1297,7 @@ class FleetTransport:
                     )
                     self._endpoint_cache[machine.id] = (now, ep)
                     self._last_good_candidate[machine.id] = (tn, h)
+                    self._learn_icmp(tn, h, machine.port, now)
                     return ep
                 err_txt = res[2] if res else "timed out"
                 errors.append(f"{tn}({h}:{machine.port}): {err_txt}")

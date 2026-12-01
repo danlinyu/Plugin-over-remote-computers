@@ -371,6 +371,10 @@ class FleetWorld:
         case.allow("subprocess.Popen", self._popen)
         case.allow("os.kill", self._kill)
         case.allow("socket.create_connection", self._connect)
+        # Watcher pings (`transport._icmp_echo`): nobody answers unless a test says so, which keeps the TCP
+        # probe in charge exactly as before pings existed.
+        self.ping_answers: Set[str] = set()
+        case.patch("remote_fleet.transport._icmp_echo", side_effect=self._ping)
         self.platform_system = case.patch("platform.system", return_value=system)
         real_exists = os.path.exists
         case.patch_attr(os.path, "exists", lambda p: True if str(p) in _SYSTEM_TOOL_PATHS else real_exists(p))
@@ -618,6 +622,10 @@ class FleetWorld:
         if host.lower() in self.up:
             return FakeSocket(self.dns.get(host.lower(), host if is_ipv4_literal(host) else "192.0.2.10"), port)
         raise socket.timeout("timed out")
+
+    def _ping(self, ip: str, timeout_sec: Any = None) -> Tuple[bool, Optional[float]]:
+        self.events.append(("ping", str(ip)))
+        return (True, 1.0) if str(ip) in self.ping_answers else (False, None)
 
     def _kill(self, pid: int, sig: int) -> None:
         if sig == 0:

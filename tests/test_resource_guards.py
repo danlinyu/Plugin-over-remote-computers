@@ -737,5 +737,163 @@ class OptInAutoConnectTests(unittest.TestCase):
         self.assertEqual(run_for(self._hawk()), ["/home/user"])
 
 
+class PingLivenessTests(unittest.TestCase):
+    """The watcher pings machines whose address is known to answer, instead of connecting to their sshd every
+    tick (each TCP probe forked an sshd process - a whole `sshd.exe` on Windows - and logged a line)."""
+
+    IP = "192.0.2.10"  # TEST-NET: never a real machine
+
+    def _setup(self, tcp_up: bool = True, record_peer: bool = True):
+        from remote_fleet import transport as tr
+
+        machine = MachineConfig(id="spark01", name="Spark 01", lan_host=self.IP, tailscale_host="", os="linux")
+        t = FleetTransport(FleetConfig(machines=[machine]))
+        calls = {"tcp": 0, "ping": 0}
+        state = {"tcp_up": tcp_up, "ping_up": True}
+
+        def fake_tcp(host: str, port: int, timeout_s: float):
+            calls["tcp"] += 1
+            if not state["tcp_up"]:
+                return False, None, "timed out"
+            if record_peer:  # what a real socket does (see `_tcp_probe`)
+                tr._PROBE_THREAD_STATE.peer_ip = host
+            return True, 1.0, ""
+
+        def fake_ping(ip: str, timeout_sec: float = 0.5):
+            calls["ping"] += 1
+            self.assertEqual(ip, self.IP)
+            return (True, 0.5) if state["ping_up"] else (False, None)
+
+        patches = [patch.object(t, "_tcp_probe", side_effect=fake_tcp), patch.object(tr, "_icmp_echo", side_effect=fake_ping)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return t, machine, calls, state
+
+    def test_after_one_tcp_success_the_watcher_only_pings(self) -> None:
+        t, m, calls, _state = self._setup()
+        self.assertTrue(t.fast_probe_endpoint(m).reachable)
+        self.assertEqual(calls, {"tcp": 1, "ping": 1})  # one real probe, one ping to learn the address answers
+        for _ in range(20):
+            ep = t.fast_probe_endpoint(m)
+            self.assertTrue(ep.reachable)
+            self.assertEqual((ep.transport, ep.host), ("lan", self.IP))
+        self.assertEqual(calls, {"tcp": 1, "ping": 21})
+
+    def test_a_missed_ping_never_decides_alone(self) -> None:
+        t, m, calls, state = self._setup()
+        t.fast_probe_endpoint(m)
+        state["ping_up"] = False  # ping lost (firewall change, packet loss) but sshd still answers
+        self.assertTrue(t.fast_probe_endpoint(m).reachable)
+        state["tcp_up"] = False  # machine really gone
+        self.assertFalse(t.fast_probe_endpoint(m).reachable)
+        self.assertGreaterEqual(calls["tcp"], 3)
+
+    def test_tcp_probe_still_runs_every_revalidation_period(self) -> None:
+        t, m, calls, _state = self._setup()
+        t.icmp_revalidate_sec = 0.0
+        for _ in range(4):
+            t.fast_probe_endpoint(m)
+        self.assertEqual(calls["tcp"], 4)
+
+    def test_nothing_is_pinged_unless_a_real_connection_reached_the_address(self) -> None:
+        t, m, calls, _state = self._setup(record_peer=False)
+        for _ in range(3):
+            self.assertTrue(t.fast_probe_endpoint(m).reachable)
+        self.assertEqual(calls, {"tcp": 3, "ping": 0})
+
+    def test_only_unicast_ipv4_is_ever_pinged(self) -> None:
+        from remote_fleet.transport import _pingable_ipv4
+
+        for addr in ("192.168.68.67", "100.85.241.120", "10.0.0.5"):
+            self.assertEqual(_pingable_ipv4(addr), addr)
+        for addr in ("127.0.0.1", "169.254.3.4", "224.0.0.1", "0.0.0.0", "fe80::1%en0", "::1", "spark01.local", "", None):
+            self.assertIsNone(_pingable_ipv4(addr))
+
+    def test_echo_reply_parsing(self) -> None:
+        import socket as socket_mod
+        import struct
+
+        from remote_fleet import transport as tr
+
+        class FakeIcmpSocket:
+            def __init__(self, replies) -> None:
+                self.replies, self.sent = replies, b""
+
+            def connect(self, addr) -> None:
+                pass
+
+            def send(self, data: bytes) -> int:
+                self.sent = data
+                return len(data)
+
+            def settimeout(self, t) -> None:
+                pass
+
+            def recv(self, n: int) -> bytes:
+                if not self.replies:
+                    raise socket_mod.timeout("timed out")
+                return self.replies.pop(0)(self.sent)
+
+            def close(self) -> None:
+                pass
+
+        ip_header = bytes([0x45]) + bytes(19)
+        echo = lambda typ: (lambda sent: ip_header + bytes([typ, 0]) + sent[2:8] + sent[8:16])  # noqa: E731
+        wrong = lambda sent: ip_header + bytes([0, 0]) + sent[2:8] + b"notours!"  # noqa: E731
+        linux = lambda sent: bytes([0, 0]) + struct.pack("!HHH", 0, 777, 1) + sent[8:16]  # noqa: E731
+        for replies, want in (([echo(0)], True), ([linux], True), ([wrong, echo(0)], True), ([echo(3)], False), ([wrong], False), ([], False)):
+            fake = FakeIcmpSocket(list(replies))
+            with patch.object(tr.socket, "socket", return_value=fake):
+                self.assertEqual(tr._icmp_echo("192.0.2.10", 0.2)[0], want)
+            self.assertEqual(fake.sent[0], 8)  # an echo request
+
+    def test_a_system_without_unprivileged_icmp_falls_back_quietly(self) -> None:
+        from remote_fleet import transport as tr
+
+        saved = dict(tr._ICMP_STATE)
+        self.addCleanup(tr._ICMP_STATE.update, saved)
+        tr._ICMP_STATE["supported"] = None
+        with patch.object(tr.socket, "socket", side_effect=PermissionError(1, "Operation not permitted")) as sock:
+            self.assertEqual(tr._icmp_echo("192.0.2.10"), (False, None))
+            self.assertEqual(tr._icmp_echo("192.0.2.10"), (False, None))
+        self.assertEqual(sock.call_count, 1)  # never retried on every tick
+
+
+class LoginAppIdleTests(unittest.TestCase):
+    """`Remote Fleet Mount.app` only supervises the Python watcher, so between events it must sleep outright."""
+
+    # sha256 of `_SWIFT_LOGIN_MOUNT_SOURCE` for each `LOGIN_APP_VERSION`. An installed app is only rebuilt when
+    # the version changes, so a source edit without a version bump never reaches the running app.
+    SOURCE_SHA256_BY_VERSION = {
+        "v4": "1b07ec5bb6e25d56184d0e4d115f1dff73c9ea97c6efc17a02a65ebd3a88c135",
+    }
+
+    def test_supervisor_blocks_instead_of_polling_for_the_child(self) -> None:
+        import re
+
+        from remote_fleet.mac_integration import _SWIFT_LOGIN_MOUNT_SOURCE as src
+
+        # `Process.waitUntilExit()` spins the calling thread's run loop on a timer: about one idle wakeup a
+        # second for as long as the watcher runs (measured: 20 wakeups in 15 s, against 0 for the handler).
+        self.assertIsNone(re.search(r"\w\.waitUntilExit\(\)", src))
+        self.assertIn("terminationHandler", src)
+        # No repeating timers in the host app at all.
+        self.assertNotIn("scheduledTimer", src)
+        self.assertNotIn("makeTimerSource", src)
+
+    def test_source_changes_come_with_a_version_bump(self) -> None:
+        import hashlib
+
+        from remote_fleet.mac_integration import LOGIN_APP_VERSION, _SWIFT_LOGIN_MOUNT_SOURCE as src
+
+        digest = hashlib.sha256(src.encode("utf-8")).hexdigest()
+        self.assertEqual(
+            self.SOURCE_SHA256_BY_VERSION.get(LOGIN_APP_VERSION),
+            digest,
+            "The Swift source changed: bump LOGIN_APP_VERSION and record the new hash here.",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

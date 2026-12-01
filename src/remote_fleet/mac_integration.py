@@ -61,7 +61,7 @@ LAUNCH_AGENT_LABEL = "com.remote-fleet.automount"
 LOGIN_APP_NAME = "Remote Fleet Mount"
 LOGIN_APP_BUNDLE_ID = "com.remote-fleet.login-mount"
 LOGIN_APP_EXECUTABLE = "RemoteFleetMount"
-LOGIN_APP_VERSION = "v3"
+LOGIN_APP_VERSION = "v4"  # bump whenever _SWIFT_LOGIN_MOUNT_SOURCE changes, so `mount-all` rebuilds the app
 LOGIN_FALLBACK_AGENT_LABEL = "com.remote-fleet.login-mount"
 
 
@@ -4803,6 +4803,10 @@ final class WatcherHost: NSObject, NSApplicationDelegate, @unchecked Sendable {
             child = proc
             lock.unlock()
 
+            // Block until the child exits. `waitUntilExit()` would spin this thread's run loop on a timer
+            // (a few idle wakeups per second, all day); the termination handler fires once, on exit.
+            let exited = DispatchSemaphore(value: 0)
+            proc.terminationHandler = { _ in exited.signal() }
             do {
                 try proc.run()
             } catch {
@@ -4813,7 +4817,7 @@ final class WatcherHost: NSObject, NSApplicationDelegate, @unchecked Sendable {
                 continue
             }
 
-            proc.waitUntilExit()
+            exited.wait()
             errHandle?.closeFile()
             let rc = proc.terminationStatus
             let runtime = Date().timeIntervalSince(startedAt)
