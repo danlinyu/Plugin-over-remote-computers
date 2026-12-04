@@ -1618,7 +1618,7 @@ class TestMacIntegration(unittest.TestCase):
                     self.assertEqual(sc[sc.index("--low-level-retries") + 1], "3")
 
                 # macOS `/sbin/mount -t nfs` uses IPv4 127.0.0.1:/ + hardened NFSv3 stability options (never `nobrowse`)
-                self.assertGreaterEqual(DAEMON_SCHEMA_VERSION, 5)
+                self.assertGreaterEqual(DAEMON_SCHEMA_VERSION, 6)
                 for mc in mount_cmds:
                     self.assertIn("127.0.0.1:/", mc)
                     self.assertNotIn("localhost:/", mc)
@@ -1630,6 +1630,10 @@ class TestMacIntegration(unittest.TestCase):
                         "intr",
                         "timeo=150",
                         "retrans=2",
+                        # Without `dumbtimer` the kernel ignores `timeo` for GETATTR/LOOKUP/ACCESS/READ/READDIR/WRITE
+                        # and soft-fails them after ~0.5 s against a fast loopback server (ETIMEDOUT + the
+                        # "Server connections interrupted" dialog).
+                        "dumbtimer",
                         "deadtimeout=0",
                         "mutejukebox",
                         "noquota",

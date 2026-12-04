@@ -504,7 +504,9 @@ def _wait_tcp_ready(port: int, proc: subprocess.Popen[Any], timeout_sec: float =
 # noquota,noatime,acreg*/acdir*, tighter `--sftp-idle-timeout 5m`, `--vfs-cache-max-size 256M`,
 # longer `--dir-cache-time`, Spotlight `.metadata_never_index` containers, and safe user-space watcher
 # teardown (`diskutil unmount force` sequentially; `deadtimeout=0` prevents XNU kernel auto-unmount lockups!).
-DAEMON_SCHEMA_VERSION = 5
+# Schema v6: adds `dumbtimer`, so the 15 s `timeo` covers every RPC (see the mount options in `_mount_sftp_directory`).
+# Bumping the schema remounts every drive once, on the next `mount-all`.
+DAEMON_SCHEMA_VERSION = 6
 
 
 def _probe_mount_health(
@@ -848,11 +850,17 @@ def _mount_sftp_directory(
                 # - soft,intr,timeo=150,retrans=2,deadtimeout=0,mutejukebox gives 15s per RPC (enough for parked HDD
                 #   spin-up or cold WSL2 boot) while failing soft on dead servers and letting our user-space watcher
                 #   detach cleanly via DiskArbitration (NEVER enable kernel `deadtimeout`, which can wedge XNU VFS/Finder!).
+                # - `dumbtimer` is what makes `timeo` apply to every RPC. Without it the kernel times GETATTR, LOOKUP,
+                #   ACCESS, READ, READDIR and WRITE with its round-trip estimator instead. Against a loopback server
+                #   that answers most calls from cache in under a millisecond, that estimate falls to its 80 ms floor.
+                #   Three expiries (80+160+320 ms) then use up `retrans=2`, so one request that waits half a second on
+                #   SFTP fails with ETIMEDOUT and raises "Server connections interrupted". `vfs.generic.nfs.client.
+                #   initialdowndelay` cannot stop it: that path is the soft-mount timeout, not the slow-server notice.
                 # - noquota,noatime + acreg*/acdir* avoids redundant RQUOTA/atime/GETATTR RPC storms on idle mounts.
                 # - Never pass `nobrowse`: Finder/NSOpenPanel hides `nobrowse` child mountpoints inside containers.
                 nfs_opts = (
                     f"vers=3,proto=tcp,port={nfs_port},mountport={nfs_port},"
-                    "soft,intr,timeo=150,retrans=2,deadtimeout=0,mutejukebox,"
+                    "soft,intr,timeo=150,retrans=2,dumbtimer,deadtimeout=0,mutejukebox,"
                     "nolocks,locallocks,noquota,noatime,nfc,"
                     "acregmin=5,acregmax=60,acdirmin=15,acdirmax=120,"
                     "rsize=131072,wsize=131072"
